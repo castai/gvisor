@@ -42,8 +42,17 @@ func cloneMount(mnt specs.Mount) specs.Mount {
 		Destination: mnt.Destination,
 		Type:        mnt.Type,
 	}
-	cloneMnt.Options = make([]string, len(mnt.Options))
-	copy(cloneMnt.Options, mnt.Options)
+	for _, opt := range mnt.Options {
+		if mnt.Destination == "/sys/fs/cgroup" && mnt.Type == "cgroup" &&
+			slices.Contains([]string{"rw", "nsdelegate", "memory_recursiveprot"}, opt) {
+			// Privileged containers inherit these options from the host cgroup
+			// mount. They vary by host runtime configuration and do not alter the
+			// checkpointed synthetic cgroup namespace. Keep an explicit "ro"
+			// significant so a real access-mode change is still rejected.
+			continue
+		}
+		cloneMnt.Options = append(cloneMnt.Options, opt)
+	}
 	sort.Strings(cloneMnt.Options)
 	cloneMnt.UIDMappings = make([]specs.LinuxIDMapping, len(mnt.UIDMappings))
 	copy(cloneMnt.UIDMappings, mnt.UIDMappings)
