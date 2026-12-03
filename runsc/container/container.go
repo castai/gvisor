@@ -1075,7 +1075,16 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 	if err := c.requireStatus("checkpoint", Created, Running, Paused); err != nil {
 		return err
 	}
-	return c.Sandbox.Checkpoint(conf, c.ID, imagePath, opts)
+	if err := c.Sandbox.Checkpoint(conf, c.ID, imagePath, opts); err != nil {
+		return err
+	}
+	if opts.PauseAfterCheckpoint && c.Status != Paused {
+		return c.modify(func() error {
+			c.changeStatus(Paused)
+			return nil
+		})
+	}
+	return nil
 }
 
 // FSSave sends the filesystem checkpointing call to the container.

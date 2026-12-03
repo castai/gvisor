@@ -2169,7 +2169,10 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
-	Compression               statefile.CompressionLevel
+	Compression statefile.CompressionLevel
+	// PauseAfterCheckpoint leaves the source checkpoint available for rollback
+	// while its application tasks are paused rather than exiting.
+	PauseAfterCheckpoint      bool
 	Resume                    bool
 	Direct                    bool
 	ExcludeCommittedZeroPages bool
@@ -2207,7 +2210,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	opt := controlapi.SaveOpts{
 		Metadata:                       opts.Compression.ToMetadata(),
 		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
-		Resume:                         opts.Resume,
+		Resume:                         opts.Resume || opts.PauseAfterCheckpoint,
+		PauseAfterCheckpoint:           opts.PauseAfterCheckpoint,
 		CudaCheckpointPath:             opts.CudaCheckpointPath,
 		CudaCheckpointSequential:       opts.CudaCheckpointSequential,
 		SplitFSCheckpointPaths:         bundles,

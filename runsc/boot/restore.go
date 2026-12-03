@@ -900,12 +900,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
-		// This closure is required to capture the final value of err.
-		if err == nil && saveOpts.Resume {
-			go l.postResume()
-		} else {
-			l.k.OnCheckpointAttempt(err)
-		}
+		l.completeCheckpoint(saveOpts, err)
 		if hasFSSave {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
@@ -950,6 +945,19 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	}
 	defer l.stopIfKilled()
 	return state.SaveWithOpts(saveOpts, execOpts)
+}
+
+func (l *Loader) completeCheckpoint(saveOpts *state.SaveOpts, err error) {
+	if err == nil && saveOpts.Resume {
+		if saveOpts.PauseAfterCheckpoint {
+			l.k.Pause()
+			l.k.OnCheckpointAttempt(err)
+		} else {
+			go l.postResume()
+		}
+	} else {
+		l.k.OnCheckpointAttempt(err)
+	}
 }
 
 // postResume runs post-resume work and then completes the checkpoint attempt.

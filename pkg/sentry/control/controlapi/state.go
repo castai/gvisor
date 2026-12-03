@@ -54,6 +54,11 @@ type SaveOpts struct {
 	// after checkpointing.
 	Resume bool
 
+	// PauseAfterCheckpoint leaves the application's tasks paused after the
+	// state has been saved, rather than resuming or exiting them. Together
+	// with Resume, it preserves a resumable original for rollback.
+	PauseAfterCheckpoint bool
+
 	// ExecOpts contains options for executing a binary during save/restore.
 	ExecOpts SaveRestoreExecOpts
 

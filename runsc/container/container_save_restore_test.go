@@ -1309,6 +1309,149 @@ func TestCheckpointRestoreEROFS(t *testing.T) {
 	}
 }
 
+func TestPauseAfterCheckpoint(t *testing.T) {
+	t.Parallel()
+	conf := testutil.TestConfig(t)
+	setup := func(t *testing.T) (*Container, string, string) {
+		dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-pause-test-")
+		if err != nil {
+			t.Fatalf("creating checkpoint directory: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		if err := os.Chmod(dir, 0777); err != nil {
+			t.Fatalf("making checkpoint directory writable: %v", err)
+		}
+		running := filepath.Join(dir, "running")
+		outputFile, err := createWriteableOutputFile(running)
+		if err != nil {
+			t.Fatalf("creating writable output file: %v", err)
+		}
+		defer outputFile.Close()
+		script := fmt.Sprintf("i=0; while true; do echo $i >> %q; sleep 0.1; i=$((i+1)); done", running)
+		spec := testutil.NewSpecWithArgs("/bin/bash", "-c", script)
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+		if err != nil {
+			t.Fatalf("setting up container: %v", err)
+		}
+		t.Cleanup(cleanup)
+		cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+		if err != nil {
+			t.Fatalf("creating container: %v", err)
+		}
+		if err := cont.Start(conf); err != nil {
+			t.Fatalf("starting container: %v", err)
+		}
+		if err := waitForFileNotEmpty(outputFile); err != nil {
+			t.Fatalf("waiting for application progress: %v", err)
+		}
+		t.Cleanup(func() { _ = cont.Destroy() })
+		return cont, running, dir
+	}
+	checkpoint := func(cont *Container, dir string, useCLI bool) error {
+		if !useCLI {
+			return cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{PauseAfterCheckpoint: true})
+		}
+		output, err := exec.Command(specutils.ExePath,
+			"--root", conf.RootDir,
+			"--debug-log", filepath.Join(dir, "cli-checkpoint.log"),
+			"checkpoint", "--image-path", dir, "--leave-paused", cont.ID).CombinedOutput()
+		if err != nil {
+			debugLog, _ := os.ReadFile(filepath.Join(dir, "cli-checkpoint.log"))
+			return fmt.Errorf("runsc checkpoint: %w: %s: %s", err, output, debugLog)
+		}
+		return nil
+	}
+	assertFn := func(t *testing.T, cont *Container, running, dir string, useCLI bool) {
+		if err := checkpoint(cont, dir, useCLI); err != nil {
+			t.Fatalf("checkpointing container: %v", err)
+		}
+		observed := cont
+		if useCLI {
+			var err error
+			observed, err = Load(conf.RootDir, FullID{SandboxID: cont.Sandbox.ID, ContainerID: cont.ID}, LoadOpts{Exact: true})
+			if err != nil {
+				t.Fatalf("loading checkpointed container: %v", err)
+			}
+		}
+		if observed.Status != Paused {
+			t.Fatalf("container status got %v, want %v", observed.Status, Paused)
+		}
+		if err := os.Remove(running); err != nil {
+			t.Fatalf("removing progress file: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if _, err := os.Stat(running); !os.IsNotExist(err) {
+			t.Fatalf("application continued running after paused checkpoint: %v", err)
+		}
+		if err := observed.Resume(); err != nil {
+			t.Fatalf("resuming source container: %v", err)
+		}
+		if observed.Status != Running {
+			t.Fatalf("container status after resume got %v, want %v", observed.Status, Running)
+		}
+		if err := waitForFileExist(running); err != nil {
+			t.Fatalf("waiting for resumed application writes: %v", err)
+		}
+	}
+	assertRestore := func(t *testing.T, cont *Container, running, dir string) {
+		if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{PauseAfterCheckpoint: true}); err != nil {
+			t.Fatalf("checkpointing container: %v", err)
+		}
+		if err := cont.Destroy(); err != nil {
+			t.Fatalf("destroying checkpointed container: %v", err)
+		}
+		restored, err := New(conf, Args{ID: cont.ID, Spec: cont.Spec, BundleDir: cont.BundleDir})
+		if err != nil {
+			t.Fatalf("creating restored container: %v", err)
+		}
+		t.Cleanup(func() { _ = restored.Destroy() })
+		if err := restored.Restore(conf, dir, sandbox.DirectIOOff, false, nil); err != nil {
+			t.Fatalf("restoring into existing sandbox: %v", err)
+		}
+		if err := os.Remove(running); err != nil {
+			t.Fatalf("removing progress file: %v", err)
+		}
+		if err := waitForFileExist(running); err != nil {
+			t.Fatalf("waiting for restored application writes: %v", err)
+		}
+	}
+	tests := []struct {
+		name            string
+		setup           func(*testing.T) (*Container, string, string)
+		useCLI          bool
+		assertFn        func(*testing.T, *Container, string, string, bool)
+		restoreExisting bool
+	}{
+		{
+			name:     "checkpointed source can resume and continue application writes",
+			setup:    setup,
+			assertFn: assertFn,
+		},
+		{
+			name:     "runsc CLI checkpointed source can resume and continue application writes",
+			setup:    setup,
+			useCLI:   true,
+			assertFn: assertFn,
+		},
+		{
+			name:            "paused checkpoint can be destroyed then restored",
+			setup:           setup,
+			restoreExisting: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cont, running, dir := tc.setup(t)
+			if tc.restoreExisting {
+				assertRestore(t, cont, running, dir)
+			} else {
+				tc.assertFn(t, cont, running, dir, tc.useCLI)
+			}
+		})
+	}
+}
+
 func TestCheckpointResume(t *testing.T) {
 	for name, conf := range configs(t, true /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {

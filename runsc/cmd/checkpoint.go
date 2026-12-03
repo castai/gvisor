@@ -37,6 +37,7 @@ type Checkpoint struct {
 	containerLoader
 	imagePath                 string
 	leaveRunning              bool
+	pauseAfterCheckpoint      bool
 	compression               CheckpointCompression
 	excludeCommittedZeroPages bool
 	cudaCheckpointPath        string
@@ -73,6 +74,7 @@ func (*Checkpoint) Usage() string {
 func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.imagePath, "image-path", "", "directory path to saved container image")
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "restart the container after checkpointing")
+	f.BoolVar(&c.pauseAfterCheckpoint, "leave-paused", false, "leave the container paused after checkpointing, for later resume")
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
 	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", true, "exclude committed zero-filled pages from checkpoint")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file")
@@ -92,7 +94,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 
 // FetchSpec implements util.SubCommand.FetchSpec.
 func (c *Checkpoint) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
-	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
+	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: !c.pauseAfterCheckpoint})
 	if err != nil {
 		return "", nil, fmt.Errorf("loading container: %w", err)
 	}
@@ -108,13 +110,16 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 
 	conf := args[0].(*config.Config)
 
-	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
+	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: !c.pauseAfterCheckpoint})
 	if err != nil {
 		util.Fatalf("loading container: %v", err)
 	}
 
 	if c.imagePath == "" {
 		util.Fatalf("image-path flag must be provided")
+	}
+	if c.leaveRunning && c.pauseAfterCheckpoint {
+		util.Fatalf("--leave-running cannot be used with --leave-paused")
 	}
 
 	if err := os.MkdirAll(c.imagePath, 0755); err != nil {
@@ -124,6 +129,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 	opts := sandbox.CheckpointOpts{
 		Compression:                c.compression.Level(),
 		Resume:                     c.leaveRunning,
+		PauseAfterCheckpoint:       c.pauseAfterCheckpoint,
 		Direct:                     c.direct,
 		ExcludeCommittedZeroPages:  c.excludeCommittedZeroPages,
 		CudaCheckpointPath:         c.cudaCheckpointPath,

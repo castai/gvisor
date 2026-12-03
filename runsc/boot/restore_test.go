@@ -17,6 +17,9 @@ package boot
 import (
 	"math"
 	"testing"
+
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/state"
 )
 
 func TestTSCOffsetFromSnapshot(t *testing.T) {
@@ -105,4 +108,17 @@ func TestTSCOffsetFromSnapshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPauseAfterCheckpointCompletion(t *testing.T) {
+	k, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("booting kernel: %v", err)
+	}
+	loader := &Loader{k: k}
+	loader.completeCheckpoint(&state.SaveOpts{Resume: true, PauseAfterCheckpoint: true}, nil)
+	if got, want := k.CheckpointGen().Count, uint32(1); got != want {
+		t.Fatalf("checkpoint generation = %d, want %d", got, want)
+	}
+	k.Unpause()
 }

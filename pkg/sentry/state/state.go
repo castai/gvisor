@@ -69,6 +69,11 @@ type SaveOpts struct {
 	// Resume indicates if the statefile is used for save-resume.
 	Resume bool
 
+	// PauseAfterCheckpoint requests that the original application remain paused
+	// after serialization for a possible rollback. The loader processes this
+	// after saving completes and never treats it as leave-running.
+	PauseAfterCheckpoint bool
+
 	// Autosave indicates if the statefile is used for autosave.
 	Autosave bool
 
