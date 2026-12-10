@@ -240,6 +240,7 @@ func (c *fsTreeVerify) Execute(ctx context.Context, f *flag.FlagSet, args ...any
 type uds struct {
 	fileName   string
 	socketPath string
+	hardlink   bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -261,6 +262,7 @@ func (*uds) Usage() string {
 func (c *uds) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.fileName, "file", "", "name of output file")
 	f.StringVar(&c.socketPath, "socket", "", "path to socket")
+	f.BoolVar(&c.hardlink, "hardlink", false, "create a hard link to the socket")
 }
 
 // Execute implements subcommands.Command.Execute.
@@ -281,6 +283,12 @@ func (c *uds) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 		log.Fatalf("error listening on socket %q: %v", c.socketPath, err)
 	}
 
+	if c.hardlink {
+		if err := os.Link(c.socketPath, c.socketPath+"-alias"); err != nil {
+			log.Fatalf("error hardlinking socket: %v", err)
+		}
+	}
+
 	go server(listener, outputFile)
 	for i := 0; ; i++ {
 		conn, err := net.Dial("unix", c.socketPath)
@@ -295,6 +303,11 @@ func (c *uds) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 }
 
+const (
+	udsProbeRequest  = "uds-probe"
+	udsProbeResponse = "uds-reply"
+)
+
 func server(listener net.Listener, out *os.File) {
 	buf := make([]byte, 16)
 
@@ -308,6 +321,14 @@ func server(listener net.Listener, out *os.File) {
 			log.Fatal("error reading from buf:", err)
 		}
 		data := buf[0:nr]
+		if string(data) == udsProbeRequest {
+			// External lifecycle probes use a separate control exchange so they
+			// cannot change the application's sequential-number stream.
+			if _, err := c.Write([]byte(udsProbeResponse)); err != nil {
+				log.Fatal("error responding to external probe:", err)
+			}
+			continue
+		}
 		fmt.Fprint(out, string(data)+"\n")
 	}
 }

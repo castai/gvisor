@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
@@ -670,6 +671,56 @@ func (i *lisafsInode) restoreInode(ctx context.Context, inode *lisafs.Inode, opt
 		}
 	}
 
+	return nil
+}
+
+// restoreHostBoundSocket rebinds an active saved socket using its restored
+// parent. Generic restore must hold fs.renameMu.
+func (i *lisafsInode) restoreHostBoundSocket(ctx context.Context, opts *vfs.CompleteRestoreOptions, binding transport.HostBoundEndpointRestorer, d *dentry) error {
+	parentFD := d.parent.Load().inode.impl.(*lisafsInode).controlFD
+	staleExists := false
+	stale, err := parentFD.Walk(ctx, d.name)
+	switch {
+	case err == nil:
+		if stale.Stat.Mode&unix.S_IFMT != unix.S_IFSOCK {
+			i.fs.client.CloseFD(ctx, stale.ControlFD, false /* flush */)
+			return fmt.Errorf("cannot replace non-socket %q with a host-bound listener", genericDebugPathname(i.fs, d))
+		}
+		if stale.Stat.Nlink > 1 {
+			i.fs.client.CloseFD(ctx, stale.ControlFD, false /* flush */)
+			return fmt.Errorf("cannot replace multi-link destination socket %q during listener restore", genericDebugPathname(i.fs, d))
+		}
+		staleExists = true
+		i.fs.client.CloseFD(ctx, stale.ControlFD, false /* flush */)
+	case linuxerr.Equals(linuxerr.ENOENT, err):
+		// A missing socket path can legitimately need recreation on the new host.
+	default:
+		return fmt.Errorf("validate host-bound socket %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+
+	if staleExists {
+		if err := parentFD.UnlinkAt(ctx, d.name, 0 /* flags */); err != nil {
+			return fmt.Errorf("remove stale socket %q: %w", genericDebugPathname(i.fs, d), err)
+		}
+	}
+	child, boundFD, err := parentFD.BindAt(ctx, binding.Type(), d.name, linux.FileMode(i.mode.Load()), lisafs.UID(i.uid.Load()), lisafs.GID(i.gid.Load()))
+	if err != nil {
+		return fmt.Errorf("bind host-bound socket %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+	transferred := false
+	defer func() {
+		if !transferred && boundFD != nil {
+			boundFD.Close(ctx)
+		}
+	}()
+
+	if err := i.restoreInode(ctx, &child, opts, d); err != nil {
+		return fmt.Errorf("restore host-bound socket metadata %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+	transferred = true
+	if err := binding.RestoreBoundSocketFD(ctx, boundFD); err != nil {
+		return fmt.Errorf("install host-bound listener %q: %w", genericDebugPathname(i.fs, d), err)
+	}
 	return nil
 }
 

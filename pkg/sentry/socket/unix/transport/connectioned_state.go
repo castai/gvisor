@@ -14,7 +14,7 @@
 
 package transport
 
-import "context"
+import stdctx "context"
 
 // saveAcceptedChan is invoked by stateify.
 func (e *connectionedEndpoint) saveAcceptedChan() []*connectionedEndpoint {
@@ -42,7 +42,7 @@ func (e *connectionedEndpoint) saveAcceptedChan() []*connectionedEndpoint {
 }
 
 // loadAcceptedChan is invoked by stateify.
-func (e *connectionedEndpoint) loadAcceptedChan(_ context.Context, acceptedSlice []*connectionedEndpoint) {
+func (e *connectionedEndpoint) loadAcceptedChan(_ stdctx.Context, acceptedSlice []*connectionedEndpoint) {
 	// If acceptedSlice is nil, then acceptedChan should also be nil.
 	if acceptedSlice != nil {
 		// Otherwise, create a new channel with the same capacity as acceptedSlice.
@@ -56,12 +56,14 @@ func (e *connectionedEndpoint) loadAcceptedChan(_ context.Context, acceptedSlice
 
 // beforeSave is invoked by stateify.
 func (e *connectionedEndpoint) beforeSave() {
-	if e.boundSocketFD != nil {
-		panic("Cannot save endpoint with bound host socket")
-	}
+	e.Lock()
+	defer e.Unlock()
+	// Keep the source listener intact. Only its need for destination
+	// reconstruction is serialized; the actual gofer FD is node-local.
+	e.restoreBoundSocketFD = e.boundSocketFD != nil
 }
 
 // afterLoad is invoked by stateify.
-func (e *connectionedEndpoint) afterLoad(context.Context) {
+func (e *connectionedEndpoint) afterLoad(stdctx.Context) {
 	e.ops.InitHandler(e, &stackHandler{}, getSendBufferLimits, getReceiveBufferLimits)
 }

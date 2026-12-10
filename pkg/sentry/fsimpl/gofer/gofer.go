@@ -285,6 +285,11 @@ type filesystem struct {
 	// save/restore. These are still accessible via open application FDs.
 	savedDeletedOpenDentries map[*dentry]struct{}
 
+	// restoredHostBoundInodes tracks endpoint identities encountered during
+	// validation of saved host-bound listeners. Multiple dentries sharing an
+	// inode must not trigger independent binds of the same saved endpoint.
+	restoredHostBoundInodes map[transport.HostBoundEndpointRestorer]struct{} `state:"nosave"`
+
 	// released is nonzero once filesystem.Release has been called.
 	released atomicbitops.Int32
 }

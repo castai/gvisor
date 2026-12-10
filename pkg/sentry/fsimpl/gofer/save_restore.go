@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -278,8 +279,14 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	fs.opts.fd = fd
 	fs.inoByKey = make(map[inoKey]uint64)
 	fs.inodeByKey = make(map[inoKey]*inode)
+	fs.restoredHostBoundInodes = make(map[transport.HostBoundEndpointRestorer]struct{})
+	defer func() { fs.restoredHostBoundInodes = nil }()
 	prevDevMinors := fs.devMinorByHostDev
 	fs.devMinorByHostDev = make(map[uint64]uint32, len(prevDevMinors))
+
+	if err := fs.root.validateUniqueHostBoundSockets(fs.restoredHostBoundInodes); err != nil {
+		return fmt.Errorf("validate host-bound socket restoration: %w", err)
+	}
 
 	if err := fs.restoreRoot(ctx, &opts); err != nil {
 		return vfs.PrependErrMsg("failed to restore root", err)
@@ -360,11 +367,44 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	return nil
 }
 
-// Preconditions: d is not synthetic.
-func (d *dentry) restoreDescendantsRecursive(ctx context.Context, opts *vfs.CompleteRestoreOptions) error {
+// restoreChildrenSnapshot returns the cached children without holding
+// childrenMu across filesystem and endpoint calls during restoration.
+func (d *dentry) restoreChildrenSnapshot() []*dentry {
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
+	children := make([]*dentry, 0, len(d.children))
 	for _, child := range d.children {
+		if child != nil {
+			children = append(children, child)
+		}
+	}
+	return children
+}
+
+// validateUniqueHostBoundSockets rejects reconstructed aliases before any
+// pathname is removed or rebound. A link count alone cannot identify this
+// reliably across all supported underlying filesystems.
+func (d *dentry) validateUniqueHostBoundSockets(seen map[transport.HostBoundEndpointRestorer]struct{}) error {
+	if binding, ok := d.inode.endpoint.(transport.HostBoundEndpointRestorer); ok && binding.ShouldRestoreBoundSocketFD() {
+		if _, ok := seen[binding]; ok {
+			return fmt.Errorf("cannot restore host-bound socket %q with hard links: its endpoint is shared with another path", genericDebugPathname(d.inode.fs, d))
+		}
+		seen[binding] = struct{}{}
+	}
+	for _, child := range d.restoreChildrenSnapshot() {
+		if child.inode.isSynthetic() {
+			continue
+		}
+		if err := child.validateUniqueHostBoundSockets(seen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Preconditions: d is not synthetic.
+func (d *dentry) restoreDescendantsRecursive(ctx context.Context, opts *vfs.CompleteRestoreOptions) error {
+	for _, child := range d.restoreChildrenSnapshot() {
 		if child == nil {
 			continue
 		}

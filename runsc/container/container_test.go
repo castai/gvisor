@@ -33,6 +33,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2015,127 +2016,295 @@ func lastHostinetSRCount(path string) (int, error) {
 	return last, nil
 }
 
+const (
+	udsProbeRequest  = "uds-probe"
+	udsProbeResponse = "uds-reply"
+)
+
+func probeExternalUDSRoundTrip(t *testing.T, socketPath string) {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
+	if err != nil {
+		t.Fatalf("external Unix socket connect to %q: %v", socketPath, err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set external Unix socket deadline: %v", err)
+	}
+	if _, err := conn.Write([]byte(udsProbeRequest)); err != nil {
+		t.Fatalf("external Unix socket request: %v", err)
+	}
+	response := make([]byte, len(udsProbeResponse))
+	if _, err := io.ReadFull(conn, response); err != nil {
+		t.Fatalf("external Unix socket response: %v", err)
+	}
+	if string(response) != udsProbeResponse {
+		t.Fatalf("external Unix socket response = %q, want %q", response, udsProbeResponse)
+	}
+}
+
+func restoreUDSForFailure(t *testing.T, conf *config.Config, spec *specs.Spec, bundleDir, checkpointDir string) error {
+	t.Helper()
+	cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+	if err != nil {
+		t.Fatalf("create restored UDS container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		return err
+	}
+	return cont.WaitRestore()
+}
+
+func testUDSHardlinkRestore(t *testing.T, conf *config.Config, spec *specs.Spec, bundleDir, socketPath, outputPath string) {
+	t.Helper()
+	hardlinkSpec := *spec
+	process := *spec.Process
+	process.Args = append(append([]string{}, process.Args...), "--hardlink")
+	hardlinkSpec.Process = &process
+	alias := socketPath + "-alias"
+	for _, name := range []string{socketPath, alias, outputPath} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("prepare hard-link fixture %q: %v", name, err)
+		}
+	}
+
+	cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: &hardlinkSpec, BundleDir: bundleDir})
+	if err != nil {
+		t.Fatalf("create hard-link socket container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("start hard-link socket container: %v", err)
+	}
+	outputFile, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatalf("open hard-link output: %v", err)
+	}
+	defer outputFile.Close()
+	if err := waitForFileNotEmpty(outputFile); err != nil {
+		t.Fatalf("hard-link socket startup: %v", err)
+	}
+	before, err := os.Lstat(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasBefore, err := os.Lstat(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, aliasBefore) {
+		t.Fatal("fixture did not create linked socket paths")
+	}
+
+	checkpointDir, err := os.MkdirTemp("/tmp", "uds-hardlink")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(checkpointDir)
+	if err := cont.Checkpoint(conf, checkpointDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+		t.Fatalf("checkpoint hard-linked socket: %v", err)
+	}
+	cont.Destroy()
+
+	err = restoreUDSForFailure(t, conf, &hardlinkSpec, bundleDir, checkpointDir)
+	if err == nil || !strings.Contains(err.Error(), "hard link") {
+		t.Fatalf("hard-linked socket restore error = %v, want hard-link rejection", err)
+	}
+	after, err := os.Lstat(alias)
+	if err != nil {
+		t.Fatalf("saved socket alias changed or removed: %v", err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("saved hard link identity changed during failed restore")
+	}
+}
+
+type udsMetadata struct {
+	uid  uint32
+	gid  uint32
+	perm os.FileMode
+}
+
+func readUDSMetadata(t *testing.T, socketPath string) udsMetadata {
+	t.Helper()
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Type() != os.ModeSocket {
+		t.Fatalf("socket path %q has type %v, want socket", socketPath, info.Mode().Type())
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("socket stat type is %T, want *syscall.Stat_t", info.Sys())
+	}
+	return udsMetadata{uid: stat.Uid, gid: stat.Gid, perm: info.Mode().Perm()}
+}
+
 // TestUnixDomainSockets checks that Checkpoint/Restore works in cases
 // with filesystem Unix Domain Socket use.
 func TestUnixDomainSockets(t *testing.T) {
 	// Skip overlay because test requires writing to host file.
 	for name, conf := range configs(t, true /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			// UDS path is limited to 108 chars for compatibility with older systems.
-			// Use '/tmp' (instead of testutil.TmpDir) to ensure the size limit is
-			// not exceeded. Assumes '/tmp' exists in the system.
-			dir, err := os.MkdirTemp("/tmp", "uds-test")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp failed: %v", err)
-			}
-			defer os.RemoveAll(dir)
+		for _, directfs := range []bool{false, true} {
+			conf.DirectFS = directfs
+			conf.HostUDS = config.HostUDSAll
+			t.Run(fmt.Sprintf("%s/directfs=%t", name, directfs), func(t *testing.T) {
+				// UDS path is limited to 108 chars for compatibility with older systems.
+				// Use '/tmp' (instead of testutil.TmpDir) to ensure the size limit is
+				// not exceeded. Assumes '/tmp' exists in the system.
+				dir, err := os.MkdirTemp("/tmp", "uds-test")
+				if err != nil {
+					t.Fatalf("os.MkdirTemp failed: %v", err)
+				}
+				defer os.RemoveAll(dir)
 
-			outputPath := filepath.Join(dir, "uds_output")
-			outputFile, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0666)
-			if err != nil {
-				t.Fatalf("error creating output file: %v", err)
-			}
-			defer outputFile.Close()
+				outputPath := filepath.Join(dir, "uds_output")
+				outputFile, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0666)
+				if err != nil {
+					t.Fatalf("error creating output file: %v", err)
+				}
+				defer outputFile.Close()
 
-			app, err := testutil.FindFile("test/cmd/test_app/test_app")
-			if err != nil {
-				t.Fatal("error finding test_app:", err)
-			}
+				app, err := testutil.FindFile("test/cmd/test_app/test_app")
+				if err != nil {
+					t.Fatal("error finding test_app:", err)
+				}
 
-			socketPath := filepath.Join(dir, "uds_socket")
-			defer os.Remove(socketPath)
+				socketPath := filepath.Join(dir, "uds_socket")
+				defer os.Remove(socketPath)
 
-			spec := testutil.NewSpecWithArgs(app, "uds", "--file", outputPath, "--socket", socketPath)
-			spec.Process.User = specs.User{
-				UID: uint32(os.Getuid()),
-				GID: uint32(os.Getgid()),
-			}
-			spec.Mounts = []specs.Mount{{
-				Type:        "bind",
-				Destination: dir,
-				Source:      dir,
-			}}
+				spec := testutil.NewSpecWithArgs(app, "uds", "--file", outputPath, "--socket", socketPath)
+				spec.Process.User = specs.User{
+					UID: uint32(os.Getuid()),
+					GID: uint32(os.Getgid()),
+				}
+				spec.Mounts = []specs.Mount{{
+					Type:        "bind",
+					Destination: dir,
+					Source:      dir,
+				}}
 
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup()
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
 
-			// Create and start the container.
-			args := Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-			}
-			cont, err := New(conf, args)
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			defer cont.Destroy()
-			if err := cont.Start(conf); err != nil {
-				t.Fatalf("error starting container: %v", err)
-			}
+				// Create and start the container.
+				args := Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				}
+				cont, err := New(conf, args)
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(conf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
 
-			// Wait until application has ran.
-			if err := waitForFileNotEmpty(outputFile); err != nil {
-				t.Fatalf("Failed to wait for output file: %v", err)
-			}
+				// Wait until application has ran, then prove a new external connection
+				// reaches the application rather than only a host kernel queue.
+				if err := waitForFileNotEmpty(outputFile); err != nil {
+					t.Fatalf("Failed to wait for output file: %v", err)
+				}
+				probeExternalUDSRoundTrip(t, socketPath)
 
-			// Checkpoint running container; save state into new file.
-			if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
-				t.Fatalf("error checkpointing container to empty file: %v", err)
-			}
+				beforeMetadata := readUDSMetadata(t, socketPath)
 
-			// Read last number outputted before checkpoint.
-			lastNum, err := readOutputNum(outputPath, -1)
-			if err != nil {
-				t.Fatalf("error with outputFile: %v", err)
-			}
+				// Checkpoint running container; save state into new file.
+				if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+					t.Fatalf("error checkpointing container to empty file: %v", err)
+				}
 
-			// Delete and recreate file before restoring.
-			if err := os.Remove(outputPath); err != nil {
-				t.Fatalf("error removing file")
-			}
-			outputFile2, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0666)
-			if err != nil {
-				t.Fatalf("error creating output file: %v", err)
-			}
-			defer outputFile2.Close()
+				// Read last number outputted before checkpoint.
+				lastNum, err := readOutputNum(outputPath, -1)
+				if err != nil {
+					t.Fatalf("error with outputFile: %v", err)
+				}
 
-			// Restore into a new container.
-			argsRestore := Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-			}
-			contRestore, err := New(conf, argsRestore)
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			defer contRestore.Destroy()
+				// Release the original listener before reconstructing the destination
+				// on the same bind-mounted host path.
+				cont.Destroy()
 
-			if err := contRestore.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
-				t.Fatalf("error restoring container: %v", err)
-			}
+				// Delete and recreate file before restoring.
+				if err := os.Remove(outputPath); err != nil {
+					t.Fatalf("error removing file")
+				}
+				outputFile2, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0666)
+				if err != nil {
+					t.Fatalf("error creating output file: %v", err)
+				}
+				defer outputFile2.Close()
 
-			// Wait until application has ran.
-			if err := waitForFileNotEmpty(outputFile2); err != nil {
-				t.Fatalf("Failed to wait for output file: %v", err)
-			}
+				// Restore into a new container.
+				argsRestore := Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				}
+				contRestore, err := New(conf, argsRestore)
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer contRestore.Destroy()
 
-			// Read first number outputted after restore.
-			firstNum, err := readOutputNum(outputPath, 0)
-			if err != nil {
-				t.Fatalf("error with outputFile: %v", err)
-			}
+				if err := contRestore.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+					t.Fatalf("error restoring container: %v", err)
+				}
 
-			// Check that lastNum is one less than firstNum.
-			if lastNum+1 != firstNum {
-				t.Errorf("error numbers not consecutive, previous: %d, next: %d", lastNum, firstNum)
-			}
-			contRestore.Destroy()
-		})
+				// Wait until application has ran, then exercise the reconstructed host
+				// listener with a new external application-level connection.
+				if err := waitForFileNotEmpty(outputFile2); err != nil {
+					t.Fatalf("Failed to wait for output file: %v", err)
+				}
+				probeExternalUDSRoundTrip(t, socketPath)
+				if afterMetadata := readUDSMetadata(t, socketPath); afterMetadata != beforeMetadata {
+					t.Fatalf("socket metadata changed from %+v to %+v", beforeMetadata, afterMetadata)
+				}
+
+				// Read first number outputted after restore.
+				firstNum, err := readOutputNum(outputPath, 0)
+				if err != nil {
+					t.Fatalf("error with outputFile: %v", err)
+				}
+
+				// Check that lastNum is one less than firstNum.
+				if lastNum+1 != firstNum {
+					t.Errorf("error numbers not consecutive, previous: %d, next: %d", lastNum, firstNum)
+				}
+				contRestore.Destroy()
+
+				t.Run("hard_link", func(t *testing.T) {
+					testUDSHardlinkRestore(t, conf, spec, bundleDir, socketPath, outputPath)
+				})
+
+				t.Run("regular_file_replacement", func(t *testing.T) {
+					if err := os.Remove(socketPath); err != nil {
+						t.Fatalf("remove socket before replacement test: %v", err)
+					}
+					const contents = "preserve-this-non-socket"
+					if err := os.WriteFile(socketPath, []byte(contents), 0o660); err != nil {
+						t.Fatalf("write non-socket replacement: %v", err)
+					}
+					err := restoreUDSForFailure(t, conf, spec, bundleDir, dir)
+					if err == nil || !strings.Contains(err.Error(), "non-socket") {
+						t.Fatalf("regular-file replacement restore error = %v, want non-socket rejection", err)
+					}
+					preserved, err := os.ReadFile(socketPath)
+					if err != nil {
+						t.Fatalf("read non-socket replacement: %v", err)
+					}
+					if string(preserved) != contents {
+						t.Fatalf("regular-file replacement changed to %q", preserved)
+					}
+				})
+			})
+		}
 	}
 }
 

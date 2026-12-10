@@ -124,13 +124,23 @@ type connectionedEndpoint struct {
 	// boundSocketFD corresponds to a bound socket on the host filesystem
 	// that may listen and accept incoming connections.
 	//
+	// boundSocketFD and its gofer listener are node-local. The source keeps
+	// ownership during save; a new FD is acquired by gofer after restore.
+	//
 	// boundSocketFD is protected by baseEndpoint.mu.
-	boundSocketFD BoundSocketFD
+	boundSocketFD BoundSocketFD `state:"nosave"`
+
+	// restoreBoundSocketFD records that a live host binding existed at save.
+	// It is not an authorization to resurrect a closed endpoint.
+	//
+	// restoreBoundSocketFD is protected by baseEndpoint.mu.
+	restoreBoundSocketFD bool
 }
 
 var (
 	_ = BoundEndpoint((*connectionedEndpoint)(nil))
 	_ = Endpoint((*connectionedEndpoint)(nil))
+	_ = HostBoundEndpointRestorer((*connectionedEndpoint)(nil))
 )
 
 // NewConnectioned creates a new unbound connectionedEndpoint.
@@ -674,6 +684,44 @@ func (e *connectionedEndpoint) SetBoundSocketFD(ctx context.Context, bsFD BoundS
 	}
 	e.boundSocketFD = bsFD
 	fdnotifier.AddFD(bsFD.NotificationFD(), e.WaitQueue)
+	return nil
+}
+
+// ShouldRestoreBoundSocketFD implements HostBoundEndpointRestorer.ShouldRestoreBoundSocketFD.
+func (e *connectionedEndpoint) ShouldRestoreBoundSocketFD() bool {
+	e.Lock()
+	defer e.Unlock()
+	return e.restoreBoundSocketFD
+}
+
+// RestoreBoundSocketFD implements HostBoundEndpointRestorer.RestoreBoundSocketFD.
+func (e *connectionedEndpoint) RestoreBoundSocketFD(ctx context.Context, bsFD BoundSocketFD) error {
+	e.Lock()
+	duplicate := e.boundSocketFD != nil
+	valid := !duplicate && e.restoreBoundSocketFD && e.path != "" && bsFD != nil
+	e.Unlock()
+	if !valid {
+		if bsFD != nil {
+			bsFD.Close(ctx)
+		}
+		if duplicate {
+			return syserr.ErrAlreadyBound.ToError()
+		}
+		return syserr.ErrInvalidEndpointState.ToError()
+	}
+
+	e.Lock()
+	e.boundSocketFD = bsFD
+	fdnotifier.AddFD(bsFD.NotificationFD(), e.WaitQueue)
+	acceptedChan := e.acceptedChan
+	e.Unlock()
+
+	if acceptedChan != nil {
+		if err := bsFD.Listen(ctx, int32(cap(acceptedChan))); err != nil {
+			e.ResetBoundSocketFD(ctx)
+			return syserr.FromError(err).ToError()
+		}
+	}
 	return nil
 }
 

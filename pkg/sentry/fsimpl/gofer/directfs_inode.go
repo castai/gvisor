@@ -894,6 +894,68 @@ func (i *directfsInode) restoreFile(ctx context.Context, controlFD int, opts *vf
 	return nil
 }
 
+// restoreHostBoundSocket rebinds an active saved socket through lisafs, which
+// retains access to the gofer's absolute host paths. Generic restore must hold
+// fs.renameMu.
+func (i *directfsInode) restoreHostBoundSocket(ctx context.Context, opts *vfs.CompleteRestoreOptions, binding transport.HostBoundEndpointRestorer, d *dentry) error {
+	parent := d.parent.Load()
+	parentFD := parent.inode.impl.(*directfsInode).controlFD
+	staleExists := false
+	var stale unix.Statx_t
+	err := unix.Statx(parentFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_TYPE, &stale)
+	switch {
+	case err == nil:
+		if stale.Mode&unix.S_IFMT != unix.S_IFSOCK {
+			return fmt.Errorf("cannot replace non-socket %q with a host-bound listener", genericDebugPathname(i.fs, d))
+		}
+		if stale.Nlink > 1 {
+			return fmt.Errorf("cannot replace multi-link destination socket %q during listener restore", genericDebugPathname(i.fs, d))
+		}
+		staleExists = true
+	case err == unix.ENOENT:
+		// A missing socket path can legitimately need recreation on the new host.
+	default:
+		return fmt.Errorf("validate host-bound socket %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+
+	parentLisa := parent.inode.impl.(*directfsInode)
+	if err := parentLisa.ensureLisafsControlFD(ctx, parent); err != nil {
+		return fmt.Errorf("initialize parent gofer FD for %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+	if staleExists {
+		if err := unix.Unlinkat(parentFD, d.name, 0); err != nil {
+			return fmt.Errorf("remove stale socket %q: %w", genericDebugPathname(i.fs, d), err)
+		}
+	}
+	child, boundFD, err := parentLisa.controlFDLisa.BindAt(ctx, binding.Type(), d.name, linux.FileMode(i.mode.Load()), lisafs.UID(i.uid.Load()), lisafs.GID(i.gid.Load()))
+	if err != nil {
+		return fmt.Errorf("bind host-bound socket %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+	transferred := false
+	defer func() {
+		if !transferred && boundFD != nil {
+			boundFD.Close(ctx)
+		}
+	}()
+	i.fs.client.CloseFD(ctx, child.ControlFD, true /* flush */)
+
+	childFD, err := tryOpen(func(flags int) (int, error) {
+		return unix.Openat(parentFD, d.name, flags, 0)
+	})
+	if err != nil {
+		return fmt.Errorf("restore host-bound socket metadata %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+	// restoreFile consumes childFD on every path, including errors.
+	if err := i.restoreFile(ctx, childFD, opts, d); err != nil {
+		return fmt.Errorf("restore host-bound socket metadata %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+	transferred = true
+	if err := binding.RestoreBoundSocketFD(ctx, boundFD); err != nil {
+		return fmt.Errorf("install host-bound listener %q: %w", genericDebugPathname(i.fs, d), err)
+	}
+	return nil
+}
+
 // doRevalidationDirectfs stats all dentries in `state`. It will update or
 // invalidate dentries in the cache based on the result.
 //

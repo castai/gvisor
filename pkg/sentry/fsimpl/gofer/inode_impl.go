@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -525,6 +526,10 @@ func (fs *filesystem) restoreRoot(ctx context.Context, opts *vfs.CompleteRestore
 		return fmt.Errorf("failed to initialize client and get root in mount %q: %w", fs.iopts.UniqueID, err)
 	}
 
+	if endpoint, ok := fs.root.inode.endpoint.(transport.HostBoundEndpointRestorer); ok && endpoint.ShouldRestoreBoundSocketFD() {
+		return fmt.Errorf("cannot restore a host-bound Unix socket as a mount root")
+	}
+
 	// The root is always non-synthetic.
 	switch it := fs.root.inode.impl.(type) {
 	case *lisafsInode:
@@ -537,10 +542,54 @@ func (fs *filesystem) restoreRoot(ctx context.Context, opts *vfs.CompleteRestore
 	}
 }
 
+// restoreHostBoundSocket reconstructs the gofer listener for an endpoint that
+// was actively host-bound at save time. Its bool result reports whether this
+// function owns restoration of the dentry. It does not close or replace the
+// source endpoint's bound FD; shared-path ownership is a separate concern.
+func (d *dentry) restoreHostBoundSocket(ctx context.Context, opts *vfs.CompleteRestoreOptions) (bool, error) {
+	binding, ok := d.inode.endpoint.(transport.HostBoundEndpointRestorer)
+	if !ok || !binding.ShouldRestoreBoundSocketFD() {
+		return false, nil
+	}
+	if d.inode.nlink.Load() > 1 {
+		return true, fmt.Errorf("cannot restore host-bound socket %q with hard links", genericDebugPathname(d.inode.fs, d))
+	}
+	if d.parent.Load() == nil {
+		return true, fmt.Errorf("cannot restore host-bound socket %q as a mount root", genericDebugPathname(d.inode.fs, d))
+	}
+
+	d.inode.fs.renameMu.Lock()
+	defer d.inode.fs.renameMu.Unlock()
+
+	switch it := d.inode.impl.(type) {
+	case *lisafsInode:
+		if it.controlFD.Ok() {
+			break
+		}
+		if err := it.restoreHostBoundSocket(ctx, opts, binding, d); err != nil {
+			return true, err
+		}
+	case *directfsInode:
+		if it.controlFD >= 0 {
+			break
+		}
+		if err := it.restoreHostBoundSocket(ctx, opts, binding, d); err != nil {
+			return true, err
+		}
+	default:
+		panic("unknown inode implementation")
+	}
+	return true, nil
+}
+
 // Preconditions:
 //   - !d.isSynthetic().
 //   - d.parent != nil and has been restored.
 func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptions) error {
+	if restored, err := d.restoreHostBoundSocket(ctx, opts); restored {
+		return err
+	}
+
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
 		// With inode sharing, we may have multiple references to the same inode.

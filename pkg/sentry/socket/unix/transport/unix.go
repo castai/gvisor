@@ -346,6 +346,27 @@ type HostBoundEndpoint interface {
 	ResetBoundSocketFD(ctx context.Context)
 }
 
+// HostBoundEndpointRestorer reconstructs an active host binding during gofer
+// restore. It is distinct from SetBoundSocketFD, which applies to a fresh
+// application bind whose guest path has not yet been populated.
+type HostBoundEndpointRestorer interface {
+	HostBoundEndpoint
+
+	// ShouldRestoreBoundSocketFD reports whether a live host binding existed
+	// when the endpoint was serialized. The endpoint must already have its
+	// saved path and accepted queue before reconstruction starts.
+	ShouldRestoreBoundSocketFD() bool
+
+	// Type returns the socket type to reconstruct through gofer BindAt.
+	Type() linux.SockType
+
+	// RestoreBoundSocketFD installs bsFD without replacing saved path or
+	// accepted-connection state, and restores listening state if necessary.
+	// bsFD ownership transfers to the endpoint. On failure, this method closes
+	// the supplied FD and removes any notifier registration it installed.
+	RestoreBoundSocketFD(ctx context.Context, bsFD BoundSocketFD) error
+}
+
 // BoundSocketFD is an interface that wraps a socket FD that was bind(2)-ed.
 // It allows to listen and accept on that socket.
 type BoundSocketFD interface {
