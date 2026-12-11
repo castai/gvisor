@@ -227,6 +227,65 @@ func testMultiContainerCheckpointRestore(t *testing.T, conf *config.Config, comp
 	}
 }
 
+// TestKillRootWaitingForRestore checks that the root container of a sandbox
+// whose restore waits for more containers can be killed, which stops the
+// sandbox.
+func TestKillRootWaitingForRestore(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+	conf.RootDir = rootDir
+
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	testSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	conts, cleanup, err := startContainers(conf, testSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("error checkpointing: %v", err)
+	}
+
+	// Restore only the root container: the restore now waits for the second.
+	bundleDir, cleanupBundle, err := testutil.SetupBundleDir(testSpecs[0])
+	if err != nil {
+		t.Fatalf("error setting up bundle: %v", err)
+	}
+	defer cleanupBundle()
+	root, err := New(conf, Args{
+		ID:                testutil.RandomContainerID(),
+		Spec:              testSpecs[0],
+		BundleDir:         bundleDir,
+		CheckpointDirPath: dir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer root.Destroy()
+	if err := root.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring root container: %v", err)
+	}
+
+	if err := root.SignalContainer(unix.SIGKILL, false); err != nil {
+		t.Fatalf("error killing the root container that waits for restore: %v", err)
+	}
+	if running, err := root.Sandbox.IsRunning(); err != nil || running {
+		t.Errorf("sandbox is still running after the kill (running=%t, err=%v)", running, err)
+	}
+	if got := root.State().Status; got != Stopped {
+		t.Errorf("root container status is %v, want %v", got, Stopped)
+	}
+}
+
 // TestFSCheckpointCommand tests filesystem checkpoint and restore functionality
 // triggered from outside the sandbox (equivalent to 'runsc fscheckpoint' CLI command).
 //

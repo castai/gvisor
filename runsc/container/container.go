@@ -972,7 +972,47 @@ func (c *Container) SignalContainer(sig unix.Signal, all bool) error {
 	if c.Status == Created {
 		return c.signalCreated(sig, all)
 	}
+	if isTerminatingSignal(sig) && c.isWaitingForRestore() {
+		return c.signalRestoring(sig, all)
+	}
 	return c.signalRunning(sig, all)
+}
+
+func isTerminatingSignal(sig unix.Signal) bool {
+	return sig == unix.SIGKILL || sig == unix.SIGTERM
+}
+
+// isWaitingForRestore reports whether the container is Running but has no
+// process yet. That is the state of a container in a sandbox whose restore
+// waits for the remaining containers of the checkpoint to be created.
+func (c *Container) isWaitingForRestore() bool {
+	if c.Status != Running || c.Sandbox == nil {
+		return false
+	}
+	if running, err := c.Sandbox.IsRunning(); err != nil || !running {
+		return false
+	}
+	state, err := c.Sandbox.ContainerRuntimeState(c.ID)
+	return err == nil && state == sentryapi.RuntimeStateCreating
+}
+
+// signalRestoring handles a terminating signal sent to a container that waits
+// for a restore. As in signalCreated, there is no process to receive it, so
+// the container is stopped instead. Without this the signal fails for as long
+// as the restore does not complete, and a restore that was abandoned can
+// never be stopped.
+func (c *Container) signalRestoring(sig unix.Signal, all bool) error {
+	return c.modify(func() error {
+		if !c.isWaitingForRestore() {
+			// The restore completed (or the container stopped) meanwhile.
+			return c.signalRunning(sig, all)
+		}
+		if err := c.Sandbox.DestroyContainer(c.ID); err != nil {
+			return fmt.Errorf("destroying container %q that waits for restore: %w", c.ID, err)
+		}
+		c.changeStatus(Stopped)
+		return nil
+	})
 }
 
 // signalRunning delivers a signal to the processes of a Running (or Stopped)
@@ -1010,7 +1050,7 @@ func (c *Container) signalCreated(sig unix.Signal, all bool) error {
 		}
 		// Still Created: only a terminating signal is actionable; there is
 		// nothing to deliver other signals to, so drop them.
-		if sig != unix.SIGKILL && sig != unix.SIGTERM {
+		if !isTerminatingSignal(sig) {
 			return nil
 		}
 		// Tear down the container. For the root container this SIGKILLs the
