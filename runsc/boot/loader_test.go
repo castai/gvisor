@@ -275,6 +275,31 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 }
 
+// TestEventDuringRestore checks that a stats request received while the
+// kernel is being replaced by the restore fails instead of using that kernel.
+func TestEventDuringRestore(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	// Mimic the restore between replacing the kernel and loading it.
+	k := l.k
+	l.mu.Lock()
+	l.state = restoringUnstarted
+	l.mu.Unlock()
+	l.k = &kernel.Kernel{}
+	defer func() { l.k = k }()
+
+	cid := l.sandboxID
+	var out sentryapi.EventOut
+	if err := l.ctrl.manager.Event(&cid, &out); err == nil {
+		t.Errorf("stats request during restore succeeded")
+	}
+}
+
 // watchStartupHeapReleases replaces l.freeOSMemory. It returns a channel that
 // receives a value for each release.
 func watchStartupHeapReleases(l *Loader) <-chan struct{} {

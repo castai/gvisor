@@ -62,6 +62,15 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 		},
 	}
 
+	// Restore replaces the kernel with an empty one and then loads it from the
+	// checkpoint, so there is nothing to report until the restore is done.
+	cm.l.mu.Lock()
+	state := cm.l.state
+	cm.l.mu.Unlock()
+	if state == restoringUnstarted || state == restoreFailed {
+		return fmt.Errorf("no stats for container %q: sandbox state is %s", *cid, state)
+	}
+
 	// PIDs and check that container exists before going further.
 	pids, err := cm.l.pidsCount(*cid)
 	if err != nil {
