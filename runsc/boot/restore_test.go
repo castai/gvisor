@@ -116,7 +116,13 @@ func TestPauseAfterCheckpointCompletion(t *testing.T) {
 		t.Fatalf("booting kernel: %v", err)
 	}
 	loader := &Loader{k: k}
+	// A successful save with PauseAfterCheckpoint returns with the kernel
+	// paused; completing the checkpoint must leave it so.
+	k.Pause()
 	loader.completeCheckpoint(&state.SaveOpts{Resume: true, PauseAfterCheckpoint: true}, nil)
+	if !k.IsPaused() {
+		t.Fatalf("kernel is not paused after the checkpoint completed")
+	}
 	if got, want := k.CheckpointGen().Count, uint32(1); got != want {
 		t.Fatalf("checkpoint generation = %d, want %d", got, want)
 	}

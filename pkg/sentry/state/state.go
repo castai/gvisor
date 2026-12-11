@@ -143,7 +143,15 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	log.Infof("Sandbox save started, pausing all tasks.")
 	k.Pause()
 	k.ReceiveTaskStates()
+	// A successful save with PauseAfterCheckpoint hands this pause over to the
+	// caller. Resuming and pausing again would let the application run past
+	// the state that was saved.
+	leavePaused := false
 	defer func() {
+		if leavePaused {
+			log.Infof("Tasks left paused after save.")
+			return
+		}
 		k.Unpause()
 		log.Infof("Tasks resumed after save.")
 	}()
@@ -196,6 +204,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	if err == nil {
 		log.Infof("Save succeeded: exiting...")
 		k.SetSaveSuccess(opts.Autosave)
+		leavePaused = opts.Resume && opts.PauseAfterCheckpoint
 	} else {
 		log.Warningf("Save failed: exiting... %v", err)
 		k.SetSaveError(err)

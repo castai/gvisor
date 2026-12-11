@@ -950,7 +950,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 func (l *Loader) completeCheckpoint(saveOpts *state.SaveOpts, err error) {
 	if err == nil && saveOpts.Resume {
 		if saveOpts.PauseAfterCheckpoint {
-			l.k.Pause()
+			// The save left the kernel paused; see state.SaveOpts.Save.
 			l.k.OnCheckpointAttempt(err)
 		} else {
 			go l.postResume()
