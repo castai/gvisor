@@ -1596,6 +1596,26 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 	return nil
 }
 
+// takeHostTTY returns the TTY that was passed when container cid was created, and
+// transfers its ownership to the caller.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) takeHostTTY(cid string) (*fd.FD, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ep, ok := l.processes[execID{cid: cid}]
+	if !ok {
+		return nil, fmt.Errorf("trying to restore a deleted container %q", cid)
+	}
+	if ep.hostTTY == nil {
+		return nil, fmt.Errorf("terminal enabled but no TTY provided. Did you set --console-socket on create?")
+	}
+	tty := ep.hostTTY
+	ep.hostTTY = nil
+	return tty, nil
+}
+
 // startSubcontainer starts a child container. It returns the thread group ID of
 // the newly created process. Used FDs are either closed or released. It's safe
 // for the caller to close any remaining files upon return.

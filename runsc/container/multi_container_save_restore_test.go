@@ -1674,6 +1674,117 @@ func TestMultiContainerCheckpointRestoreJoinPIDNamespace(t *testing.T) {
 	}
 }
 
+// TestMultiContainerCheckpointRestoreTerminal checks that a container with a
+// terminal is restored onto the terminal that was created for it.
+func TestMultiContainerCheckpointRestoreTerminal(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	setupTestRootDir(t, conf)
+
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding file: %q, %v", dir, err)
+	}
+
+	// newConsole returns a console socket path, and a function that returns the
+	// terminal received on it.
+	newConsole := func() (string, func() *os.File) {
+		sock, err := socketPath(t.TempDir())
+		if err != nil {
+			t.Fatalf("error getting socket path: %v", err)
+		}
+		srv, cleanup := createConsoleSocket(t, sock)
+		t.Cleanup(cleanup)
+		return sock, func() *os.File {
+			tty, err := receiveConsolePTY(srv)
+			if err != nil {
+				t.Fatalf("error receiving console FD: %v", err)
+			}
+			t.Cleanup(func() { tty.Close() })
+			return tty
+		}
+	}
+	// checkReply sends line to the shell on tty and waits for its reply.
+	checkReply := func(tty *os.File, line string) {
+		t.Helper()
+		if _, err := tty.Write([]byte(line + "\n")); err != nil {
+			t.Fatalf("error writing to terminal: %v", err)
+		}
+		found := make(chan error, 1)
+		go func() {
+			var out []byte
+			buf := make([]byte, 1024)
+			for !strings.Contains(string(out), "got "+line) {
+				n, err := tty.Read(buf)
+				if err != nil {
+					found <- fmt.Errorf("reading from terminal: %w, output: %q", err, out)
+					return
+				}
+				out = append(out, buf[:n]...)
+			}
+			found <- nil
+		}()
+		select {
+		case err := <-found:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("no reply to %q on the terminal", line)
+		}
+	}
+
+	podSpecs, ids := createSpecs(sleepCmd, []string{"/bin/sh", "-c", `while read line; do echo "got $line"; done`})
+	podSpecs[1].Process.Terminal = true
+
+	sock, receiveTTY := newConsole()
+	conts, cleanup, err := startContainersWithArgs(conf, podSpecs, ids, func(i int, args *Args) {
+		if i == 1 {
+			args.ConsoleSocket = sock
+		}
+	})
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	checkReply(receiveTTY(), "before")
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("error checkpointing: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	sock, receiveTTY = newConsole()
+	for i, spec := range podSpecs {
+		bundleDir, cleanup, err := testutil.SetupBundleDir(spec)
+		if err != nil {
+			t.Fatalf("error setting up container: %v", err)
+		}
+		defer cleanup()
+		args := Args{
+			ID:                newIDs[i],
+			Spec:              spec,
+			BundleDir:         bundleDir,
+			CheckpointDirPath: dir,
+		}
+		if i == 1 {
+			args.ConsoleSocket = sock
+		}
+		cont, err := New(conf, args)
+		if err != nil {
+			t.Fatalf("error creating container: %v", err)
+		}
+		defer cont.Destroy()
+		if err := cont.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			t.Fatalf("error restoring container: %v", err)
+		}
+	}
+	checkReply(receiveTTY(), "after")
+}
+
 // TestMultiContainerCheckpointRestoreJoinCgroupNamespace checks that a
 // container started after restore joins a restored container's cgroup
 // namespace by path.

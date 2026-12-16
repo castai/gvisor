@@ -281,6 +281,15 @@ type restorer struct {
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
+	if spec.Process.Terminal {
+		tty, err := l.takeHostTTY(cid)
+		if err != nil {
+			return false, err
+		}
+		// The container's stdin, stdout and stderr share one file, which is saved
+		// as application FD 0.
+		stdioFDs = []*fd.FD{tty}
+	}
 	containerName := r.registerContainer(l, spec, cid)
 	info := &containerInfo{
 		cid:               cid,
