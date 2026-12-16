@@ -59,3 +59,19 @@ func DirentNames(dirfd int) ([]string, error) {
 func RenameAt(oldDirFD int, oldName string, newDirFD int, newName string) error {
 	return RenameAt2(oldDirFD, oldName, newDirFD, newName, 0)
 }
+
+// IsNewFileOwnerSetByServer returns true if err, returned by chown(2) on the
+// newly created file fd, means that the file server chooses the owner of new
+// files. An NFS server that maps all users to one, such as an Amazon EFS access
+// point, does so and rejects chown(2). On Linux creating a file there succeeds,
+// because the client does not need chown(2) to set the owner.
+func IsNewFileOwnerSetByServer(fd int, err error) bool {
+	if err != unix.EPERM {
+		return false
+	}
+	var s unix.Statfs_t
+	if err := unix.Fstatfs(fd, &s); err != nil {
+		return false
+	}
+	return s.Type == unix.NFS_SUPER_MAGIC
+}

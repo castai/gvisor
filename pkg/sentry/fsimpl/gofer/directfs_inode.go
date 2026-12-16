@@ -660,7 +660,7 @@ func (i *directfsInode) getCreatedChild(name string, uid auth.KUID, gid auth.KGI
 		return nil, err
 	}
 
-	if err := fchown(childFD, uid, gid); err != nil {
+	if err := fchown(childFD, uid, gid); err != nil && !fsutil.IsNewFileOwnerSetByServer(childFD, err) {
 		deleteChild()
 		_ = unix.Close(childFD)
 		return nil, err

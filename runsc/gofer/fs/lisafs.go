@@ -649,7 +649,7 @@ func (fd *controlFDLisa) OpenCreate(mode linux.FileMode, uid lisafs.UID, gid lis
 	defer cu.Clean()
 
 	// Set the owners as requested by the client.
-	if err := fchown(childHostFD, uid, gid); err != nil {
+	if err := fchown(childHostFD, uid, gid); err != nil && !fsutil.IsNewFileOwnerSetByServer(childHostFD, err) {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 
@@ -705,7 +705,7 @@ func (fd *controlFDLisa) Mkdir(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
-	if err := fchown(childDirFd, uid, gid); err != nil {
+	if err := fchown(childDirFd, uid, gid); err != nil && !fsutil.IsNewFileOwnerSetByServer(childDirFd, err) {
 		unix.Close(childDirFd)
 		return nil, lisafs.Statx{}, err
 	}
@@ -761,7 +761,7 @@ func (fd *controlFDLisa) Mknod(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
-	if err := fchown(childFD, uid, gid); err != nil {
+	if err := fchown(childFD, uid, gid); err != nil && !fsutil.IsNewFileOwnerSetByServer(childFD, err) {
 		unix.Close(childFD)
 		return nil, lisafs.Statx{}, err
 	}
@@ -798,7 +798,7 @@ func (fd *controlFDLisa) Symlink(name string, target string, uid lisafs.UID, gid
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
-	if err := fchown(symlinkFD, uid, gid); err != nil {
+	if err := fchown(symlinkFD, uid, gid); err != nil && !fsutil.IsNewFileOwnerSetByServer(symlinkFD, err) {
 		unix.Close(symlinkFD)
 		return nil, lisafs.Statx{}, err
 	}
@@ -1154,7 +1154,7 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 		_ = unix.Close(sockFileFD)
 	})
 
-	if err := fchown(sockFileFD, uid, gid); err != nil {
+	if err := fchown(sockFileFD, uid, gid); err != nil && !fsutil.IsNewFileOwnerSetByServer(sockFileFD, err) {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 
