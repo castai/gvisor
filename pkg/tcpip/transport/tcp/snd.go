@@ -1266,7 +1266,13 @@ func (s *sender) SetPipe() {
 			// NOTE: here we mark the whole segment as lost. We do not try
 			// and test every byte in our write buffer as we maintain our
 			// pipe in terms of outstanding packets and not bytes.
-			if !s.ep.scoreboard.IsRangeLost(sb) {
+			//
+			// RACK also detects losses that the scoreboard does not show,
+			// for example when a retransmit timeout repairs the head of a
+			// flight that was lost completely. Counting those segments
+			// would fill the congestion window with data that has left
+			// the network, and only another timeout could send again.
+			if !s1.lost && !s.ep.scoreboard.IsRangeLost(sb) {
 				pipe++
 			}
 			// SetPipe():

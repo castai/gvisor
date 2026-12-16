@@ -460,6 +460,44 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 	}
 }
 
+// TestRACKRecoveryAfterRTORepairsLostFlight tests that one retransmit timeout is
+// enough to repair a flight that was lost completely. RACK marks the rest of the
+// flight as lost when the first retransmission is acknowledged, and segments that
+// are lost must not count as in flight, or only another timeout can send again.
+func TestRACKRecoveryAfterRTORepairsLostFlight(t *testing.T) {
+	for _, algorithm := range []string{"reno", "cubic"} {
+		t.Run(algorithm, func(t *testing.T) {
+			t.Parallel()
+			c := context.New(t, uint32(mtu))
+			defer c.Cleanup()
+
+			cc := tcpip.CongestionControlOption(algorithm)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cc); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%s): %s", algorithm, err)
+			}
+
+			// Send 10 packets. All of them are lost.
+			const numPackets = 10
+			data := e2e.SendAndReceiveWithSACK(t, c, maxPayload, numPackets, true /* enableRACK */)
+
+			// The PTO fires and sends packet #10 as a TLP, which is also lost.
+			c.ReceiveAndCheckPacketWithOptions(data, (numPackets-1)*maxPayload, maxPayload, e2e.TSOptionSize)
+
+			// The RTO fires and retransmits packet #1. Each ACK then lets the
+			// sender retransmit more of the flight.
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			for offset := 0; offset < len(data); offset += maxPayload {
+				c.ReceiveAndCheckPacketWithOptions(data, offset, maxPayload, e2e.TSOptionSize)
+				c.SendAck(seq, offset+maxPayload)
+			}
+
+			if got := c.Stack().Stats().TCP.Timeouts.Value(); got != 1 {
+				t.Errorf("got stats.TCP.Timeouts.Value() = %d, want = 1", got)
+			}
+		})
+	}
+}
+
 // TestNoTLPRecoveryOnDSACK tests the scenario where the sender speculates a
 // tail loss and sends a TLP. Everything is received and acked. The probe
 // segment is DSACKed. No fast recovery should be triggered in this case.
@@ -1332,14 +1370,17 @@ func TestRACKWithWindowFull(t *testing.T) {
 	// Wait for RTT to trigger recovery.
 	time.Sleep(info.RTT)
 
-	// Expect retransmission of #2 packet.
-	c.ReceiveAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
+	// Expect retransmission of the lost packets #2 to #7, which fill the
+	// congestion window.
+	for i := 2; i < numPkts-2; i++ {
+		c.ReceiveAndCheckPacketWithOptions(data, i*maxPayload, maxPayload, e2e.TSOptionSize)
+	}
 
 	// Send ACK for #2 packet.
 	c.SendAck(seq, 3*maxPayload)
 
-	// Expect retransmission of #3 packet.
-	c.ReceiveAndCheckPacketWithOptions(data, 3*maxPayload, maxPayload, e2e.TSOptionSize)
+	// Expect retransmission of #8 packet, the last lost one.
+	c.ReceiveAndCheckPacketWithOptions(data, (numPkts-2)*maxPayload, maxPayload, e2e.TSOptionSize)
 
 	// Send ACK with zero window size.
 	c.SendPacket(nil, &context.Headers{
