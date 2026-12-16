@@ -2257,10 +2257,25 @@ func (s *Stack) Close() {
 // AbortEndpoints aborts all registered transport endpoints, so that the peers
 // of TCP connections get a RST. It also works on a paused stack. The stack is
 // of no use afterwards: call it only if the sandbox is about to be destroyed.
+//
+// The RSTs have left the stack when it returns. Otherwise they are lost if the
+// sandbox is killed before the queueing disciplines get to send them.
 func (s *Stack) AbortEndpoints() {
 	s.paused.Store(false)
 	for _, e := range s.RegisteredEndpoints() {
 		e.Abort()
+	}
+
+	var qDiscs []FlushableQueueingDiscipline
+	s.mu.RLock()
+	for _, nic := range s.nics {
+		if qDisc, ok := nic.qDisc.(FlushableQueueingDiscipline); ok {
+			qDiscs = append(qDiscs, qDisc)
+		}
+	}
+	s.mu.RUnlock()
+	for _, qDisc := range qDiscs {
+		qDisc.Flush()
 	}
 }
 

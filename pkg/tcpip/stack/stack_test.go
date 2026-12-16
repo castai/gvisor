@@ -6143,3 +6143,34 @@ func TestNetworkProtocolEnabled(t *testing.T) {
 	}
 	checkState(false /* wantGlobal */, false /* wantDefault */, map[tcpip.NICID]bool{nicID1: true, nicID2: false})
 }
+
+// flushRecorder is a queueing discipline that records whether it was flushed.
+type flushRecorder struct {
+	flushed bool
+}
+
+func (*flushRecorder) WritePacket(*stack.PacketBuffer) tcpip.Error { return nil }
+
+func (*flushRecorder) Close() {}
+
+func (q *flushRecorder) Flush() { q.flushed = true }
+
+// The sandbox is killed after AbortEndpoints, so the RSTs must not stay behind
+// in a queueing discipline.
+func TestAbortEndpointsFlushesQueueingDisciplines(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+
+	qDiscs := map[tcpip.NICID]*flushRecorder{1: {}, 2: {}}
+	for id, qDisc := range qDiscs {
+		if err := s.CreateNICWithOptions(id, channel.New(1, defaultMTU, ""), stack.NICOptions{QDisc: qDisc}); err != nil {
+			t.Fatalf("CreateNICWithOptions(%d, _, _): %s", id, err)
+		}
+	}
+	s.AbortEndpoints()
+	for id, qDisc := range qDiscs {
+		if !qDisc.flushed {
+			t.Errorf("queueing discipline of NIC %d was not flushed", id)
+		}
+	}
+}
