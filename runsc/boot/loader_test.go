@@ -15,7 +15,9 @@
 package boot
 
 import (
+	gocontext "context"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"os"
@@ -37,6 +39,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
@@ -812,6 +817,89 @@ func TestConfigureNetworkAllowLiveTCPMigration(t *testing.T) {
 		})
 	}
 }
+
+// TestSaveLeavePausedStopsNetwork checks that TCP stays stopped after a save that
+// leaves the kernel paused, until the kernel is unpaused. A stack that runs on
+// acknowledges data that the checkpoint does not hold, and the peer never sends
+// that data again to the restored sandbox.
+func TestSaveLeavePausedStopsNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		leavePaused bool
+		saves       int
+	}{
+		{name: "resumed after the save", saves: 1},
+		{name: "left paused", leavePaused: true, saves: 1},
+		{name: "left paused by two saves", leavePaused: true, saves: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig()
+			conf.Network = config.NetworkSandbox
+			l, cleanup, err := createLoader(conf, testSpec())
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			s := l.k.RootNetworkNamespace().Stack().(*netstack.Stack)
+			localhost := net.IP{127, 0, 0, 1}
+			l.mu.Lock()
+			l.networkArgs = &sentryapi.CreateLinksAndRoutesArgs{
+				LoopbackLinks: []sentryapi.LoopbackLink{{
+					Name:      "lo",
+					Addresses: []sentryapi.IPWithPrefix{{Address: localhost, PrefixLen: 8}},
+					Routes: []sentryapi.Route{{
+						Destination: net.IPNet{IP: net.IP{127, 0, 0, 0}, Mask: net.IPMask{255, 0, 0, 0}},
+					}},
+				}},
+			}
+			err = l.ConfigureNetwork(s)
+			l.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ConfigureNetwork(): %v", err)
+			}
+
+			ctx := l.k.SupervisorContext()
+			l.k.Pause()
+			for range tc.saves {
+				if err := l.k.SaveTo(ctx, nopWriteCloser{io.Discard}, nil, nil, false, true /* resume */, tc.leavePaused, nil, vfs.PrepareSaveOptions{}, nil); err != nil {
+					t.Fatalf("SaveTo(): %v", err)
+				}
+			}
+
+			addr := tcpip.FullAddress{Addr: tcpip.AddrFromSlice(localhost), Port: 8080}
+			listener, err := gonet.ListenTCP(s.Stack, addr, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatalf("ListenTCP(): %v", err)
+			}
+			defer listener.Close()
+			connect := func(timeout time.Duration) error {
+				ctx, cancel := gocontext.WithTimeout(gocontext.Background(), timeout)
+				defer cancel()
+				c, err := gonet.DialContextTCP(ctx, s.Stack, addr, ipv4.ProtocolNumber)
+				if err == nil {
+					c.Close()
+				}
+				return err
+			}
+
+			if tc.leavePaused {
+				if err := connect(500 * time.Millisecond); err == nil {
+					t.Errorf("connected while the kernel was left paused")
+				}
+			}
+			l.k.Unpause()
+			if err := connect(10 * time.Second); err != nil {
+				t.Errorf("connecting after the kernel was unpaused: %v", err)
+			}
+		})
+	}
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
 
 func TestSignalUnkillablePolicyMapping(t *testing.T) {
 	for _, tc := range []struct {

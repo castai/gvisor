@@ -210,6 +210,7 @@ go_test(
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/tcpip",
+        "//pkg/tcpip/adapters/gonet",
         "//pkg/tcpip/checksum",
         "//pkg/tcpip/header",
         "//pkg/tcpip/network/ipv4",

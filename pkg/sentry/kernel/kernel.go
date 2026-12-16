@@ -159,6 +159,13 @@ type Kernel struct {
 	// Kernel.SendExternalSignal.)
 	extMu sync.Mutex `state:"nosave"`
 
+	// netstackLeftPaused is true if a save left the root network namespace's
+	// stack paused, see SaveTo. Unpause resumes the stack.
+	//
+	// It is protected by extMu. checklocks cannot express this, because the
+	// save runs in a callback of quiescePausedAnd, which holds the lock.
+	netstackLeftPaused bool `state:"nosave"`
+
 	// started is true if Start has been called. Unless otherwise specified,
 	// all Kernel fields become immutable once started becomes true.
 	//
@@ -802,12 +809,17 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 // SaveTo saves the state of k to stateFile. It takes ownership of stateFile,
 // pagesMetadata, pagesFile, and fsOpts, even if it returns a non-nil error.
 //
+// If leavePaused is true, a successful save leaves the network stack paused
+// until the kernel is unpaused. Otherwise TCP would acknowledge data that the
+// checkpoint does not hold, and the peer would not send it again to a sandbox
+// restored from the checkpoint.
+//
 // Preconditions: The kernel must be paused throughout the call to SaveTo.
 //
 // +checklocksexclude:k.extMu
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
+func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, leavePaused bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
 	// The bypass is part of the saved task state, so it is armed before the
 	// state is written and covers both resuming after the save and restoring.
 	k.armSeccompRestartSyscallBypasses()
@@ -839,14 +851,14 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 			state.EnableGraphEngine(*graphEngine)
 			defer state.EnableGraphEngine(prevGraphEngine)
 		}
-		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
+		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, leavePaused, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
 	})
 }
 
 // saveToLocked saves the kernel state while the kernel is paused and quiesced.
 //
 // Preconditions: The kernel must be paused and quiesced.
-func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
+func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, leavePaused bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) (retErr error) {
 	saveStart := time.Now()
 
 	// Discard unsavable mappings, such as those for host file descriptors.
@@ -916,8 +928,18 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		// Stack.removeConf should be true when resume=false and vice versa.
 		k.rootNetworkNamespace.Stack().SetRemoveConf(!resume)
 		log.Infof("Pausing root network namespace")
-		k.rootNetworkNamespace.Stack().Pause()
-		defer k.rootNetworkNamespace.Stack().Resume()
+		// Pausing a paused stack blocks forever.
+		if !k.netstackLeftPaused {
+			k.rootNetworkNamespace.Stack().Pause()
+		}
+		k.netstackLeftPaused = false
+		defer func() {
+			if leavePaused && retErr == nil {
+				k.netstackLeftPaused = true
+				return
+			}
+			k.rootNetworkNamespace.Stack().Resume()
+		}()
 		log.Infof("Pausing root network namespace took [%s].", time.Since(netstackPauseStart))
 	}
 
@@ -2010,6 +2032,10 @@ func (k *Kernel) Unpause() {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	k.tasks.EndExternalStop()
+	if k.netstackLeftPaused && !k.tasks.isExternallyStopped() {
+		k.netstackLeftPaused = false
+		k.rootNetworkNamespace.Stack().Resume()
+	}
 }
 
 // SendExternalSignal injects a signal into the kernel.
