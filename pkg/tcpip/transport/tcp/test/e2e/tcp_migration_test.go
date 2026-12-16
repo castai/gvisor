@@ -44,9 +44,11 @@ func TestTCPMigration(t *testing.T) {
 		allowMigration       bool
 		removeConf           bool
 		hasRouteAfterRestore bool
-		wantOriginalState    tcp.EndpointState
-		wantRestoredState    tcp.EndpointState
-		expectRestored       bool
+		// closeAtRestore returns the connection to close, given the test's own.
+		closeAtRestore    func(stack.TransportEndpointID) stack.TransportEndpointID
+		wantOriginalState tcp.EndpointState
+		wantRestoredState tcp.EndpointState
+		expectRestored    bool
 	}{
 		{
 			name:                 "MigrationAllowed_RemoveConf_RouteExists",
@@ -74,6 +76,27 @@ func TestTCPMigration(t *testing.T) {
 			wantOriginalState:    tcp.StateEstablished,
 			wantRestoredState:    tcp.StateError,
 			expectRestored:       true,
+		},
+		{
+			name:                 "MigrationAllowed_ClosedAtRestore",
+			allowMigration:       true,
+			hasRouteAfterRestore: true,
+			closeAtRestore:       func(id stack.TransportEndpointID) stack.TransportEndpointID { return id },
+			wantOriginalState:    tcp.StateEstablished,
+			wantRestoredState:    tcp.StateError,
+			expectRestored:       true,
+		},
+		{
+			name:                 "MigrationAllowed_OtherConnectionClosedAtRestore",
+			allowMigration:       true,
+			hasRouteAfterRestore: true,
+			closeAtRestore: func(id stack.TransportEndpointID) stack.TransportEndpointID {
+				id.RemotePort++
+				return id
+			},
+			wantOriginalState: tcp.StateEstablished,
+			wantRestoredState: tcp.StateEstablished,
+			expectRestored:    true,
 		},
 	}
 
@@ -112,6 +135,23 @@ func TestTCPMigration(t *testing.T) {
 			})
 			restoredStack.SetAllowLiveTCPMigration(tc.allowMigration)
 			defer restoredStack.Destroy()
+			if tc.closeAtRestore != nil {
+				local, err := c.EP.GetLocalAddress()
+				if err != nil {
+					t.Fatalf("GetLocalAddress failed: %v", err)
+				}
+				remote, err := c.EP.GetRemoteAddress()
+				if err != nil {
+					t.Fatalf("GetRemoteAddress failed: %v", err)
+				}
+				id := stack.TransportEndpointID{
+					LocalPort:     local.Port,
+					LocalAddress:  local.Addr,
+					RemotePort:    remote.Port,
+					RemoteAddress: remote.Addr,
+				}
+				restoredStack.SetConnectionsClosedAtRestore([]stack.TransportEndpointID{tc.closeAtRestore(id)})
+			}
 
 			loadStats, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), restoredStack)
 			if err != nil {

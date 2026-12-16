@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
@@ -1093,6 +1094,11 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	// checkpoint that keeps the sandbox alive is closed without it.
 	if ns, ok := s.(*netstack.Stack); ok {
 		ns.Stack.SetAllowLiveTCPMigration(l.root.conf.AllowLiveTCPMigration)
+		ids, err := parseTCPConnections(l.root.spec.Annotations[specutils.AnnotationCloseTCPConnections])
+		if err != nil {
+			return fmt.Errorf("parsing %s annotation: %w", specutils.AnnotationCloseTCPConnections, err)
+		}
+		ns.Stack.SetConnectionsClosedAtRestore(ids)
 	}
 
 	if l.networkArgs == nil {
@@ -1126,6 +1132,37 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 		return err
 	}
 	return nil
+}
+
+// parseTCPConnections parses the value of
+// specutils.AnnotationCloseTCPConnections.
+func parseTCPConnections(value string) ([]stack.TransportEndpointID, error) {
+	if value == "" {
+		return nil, nil
+	}
+	var ids []stack.TransportEndpointID
+	for _, conn := range strings.Split(value, ",") {
+		localStr, remoteStr, ok := strings.Cut(conn, "-")
+		if !ok {
+			return nil, fmt.Errorf("connection %q is not <local address>-<remote address>", conn)
+		}
+		local, err := netip.ParseAddrPort(localStr)
+		if err != nil {
+			return nil, fmt.Errorf("local address of connection %q: %w", conn, err)
+		}
+		remote, err := netip.ParseAddrPort(remoteStr)
+		if err != nil {
+			return nil, fmt.Errorf("remote address of connection %q: %w", conn, err)
+		}
+		// Endpoints of dual-stack sockets hold IPv4 addresses in 4 bytes.
+		ids = append(ids, stack.TransportEndpointID{
+			LocalPort:     local.Port(),
+			LocalAddress:  tcpip.AddrFromSlice(local.Addr().Unmap().AsSlice()),
+			RemotePort:    remote.Port(),
+			RemoteAddress: tcpip.AddrFromSlice(remote.Addr().Unmap().AsSlice()),
+		})
+	}
+	return ids, nil
 }
 
 // createProcessArgs creates args that can be used with kernel.CreateProcess.

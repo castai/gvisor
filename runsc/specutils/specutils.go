@@ -87,6 +87,13 @@ const (
 	// AnnotationCPUFeatures is the annotation used to control cpu features
 	// that exposed to user apps.
 	AnnotationCPUFeatures = "dev.gvisor.internal.cpufeatures"
+
+	// AnnotationCloseTCPConnections lists TCP connections that are closed when
+	// the sandbox is restored, although live TCP migration is allowed. Set it on
+	// the sandbox's root container. The value is a comma-separated list of
+	// <local address>-<remote address>, e.g.
+	// "10.0.0.2:41000-192.0.2.1:443,[fd00::2]:41000-[2001:db8::1]:443".
+	AnnotationCloseTCPConnections = "dev.gvisor.internal.close-tcp-connections"
 )
 
 // LINT.ThenChange(:Features)

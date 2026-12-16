@@ -212,6 +212,11 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 	}
 
 	epState := EndpointState(e.origEndpointState)
+	if epState.connected() && e.stack.ClosedAtRestore(id) {
+		e.closeEndpointAtRestore()
+		return
+	}
+
 	switch {
 	case epState.connected():
 		if e.stack.AllowLiveTCPMigration() {

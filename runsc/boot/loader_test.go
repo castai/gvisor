@@ -42,6 +42,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
@@ -813,6 +814,93 @@ func TestConfigureNetworkAllowLiveTCPMigration(t *testing.T) {
 			}
 			if got := s.Stack.AllowLiveTCPMigration(); got != allow {
 				t.Errorf("AllowLiveTCPMigration() = %t, want %t", got, allow)
+			}
+		})
+	}
+}
+
+// TestConfigureNetworkCloseTCPConnections checks that ConfigureNetwork tells the
+// stack which connections the annotation closes at restore.
+func TestConfigureNetworkCloseTCPConnections(t *testing.T) {
+	v4 := stack.TransportEndpointID{
+		LocalAddress:  tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		LocalPort:     41000,
+		RemoteAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
+		RemotePort:    443,
+	}
+	v6 := stack.TransportEndpointID{
+		LocalAddress:  tcpip.AddrFrom16([16]byte{0: 0xfd, 15: 2}),
+		LocalPort:     41000,
+		RemoteAddress: tcpip.AddrFrom16([16]byte{0: 0x20, 1: 0x01, 2: 0x0d, 3: 0xb8, 15: 1}),
+		RemotePort:    443,
+	}
+	for _, tc := range []struct {
+		name       string
+		annotation string
+		want       []stack.TransportEndpointID
+		wantKept   []stack.TransportEndpointID
+		wantErr    bool
+	}{
+		{
+			name:     "none",
+			wantKept: []stack.TransportEndpointID{v4, v6},
+		},
+		{
+			name:       "one",
+			annotation: "10.0.0.2:41000-192.0.2.1:443",
+			want:       []stack.TransportEndpointID{v4},
+			wantKept:   []stack.TransportEndpointID{v6},
+		},
+		{
+			name:       "several",
+			annotation: "10.0.0.2:41000-192.0.2.1:443,[fd00::2]:41000-[2001:db8::1]:443",
+			want:       []stack.TransportEndpointID{v4, v6},
+		},
+		{
+			name:       "no remote address",
+			annotation: "10.0.0.2:41000",
+			wantErr:    true,
+		},
+		{
+			name:       "no port",
+			annotation: "10.0.0.2-192.0.2.1:443",
+			wantErr:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig()
+			conf.Network = config.NetworkSandbox
+			spec := testSpec()
+			if tc.annotation != "" {
+				spec.Annotations = map[string]string{specutils.AnnotationCloseTCPConnections: tc.annotation}
+			}
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			s, ok := l.k.RootNetworkNamespace().Stack().(*netstack.Stack)
+			if !ok {
+				t.Fatalf("root network stack is not netstack")
+			}
+			l.mu.Lock()
+			l.networkArgs = &sentryapi.CreateLinksAndRoutesArgs{}
+			err = l.ConfigureNetwork(s)
+			l.mu.Unlock()
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("ConfigureNetwork() = %v, want error: %t", err, tc.wantErr)
+			}
+			for _, id := range tc.want {
+				if !s.Stack.ClosedAtRestore(id) {
+					t.Errorf("connection %+v is not closed at restore", id)
+				}
+			}
+			for _, id := range tc.wantKept {
+				if s.Stack.ClosedAtRestore(id) {
+					t.Errorf("connection %+v is closed at restore", id)
+				}
 			}
 		})
 	}

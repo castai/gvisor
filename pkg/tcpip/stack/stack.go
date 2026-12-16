@@ -218,6 +218,11 @@ type Stack struct {
 	// during save/restore.
 	allowLiveTCPMigration bool `state:"nosave"`
 
+	// closedAtRestore holds the TCP connections that are closed when they are
+	// restored, although live TCP migration is allowed.
+	// +checklocks:mu
+	closedAtRestore map[TransportEndpointID]struct{} `state:"nosave"`
+
 	// externalNetworkingDisabled indicates whether external networking is
 	// disabled. This means all non-loopback NICs are disabled.
 	externalNetworkingDisabled bool
@@ -2942,6 +2947,28 @@ func (s *Stack) SetAllowLiveTCPMigration(allow bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.allowLiveTCPMigration = allow
+}
+
+// ClosedAtRestore returns if the TCP connection id must be closed when it is
+// restored.
+func (s *Stack) ClosedAtRestore(id TransportEndpointID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.closedAtRestore[id]
+	return ok
+}
+
+// SetConnectionsClosedAtRestore sets the TCP connections that are closed when
+// they are restored. Use it for connections that can't work from where the
+// sandbox is restored, such as those that the source host masqueraded. It must
+// be called before Restore.
+func (s *Stack) SetConnectionsClosedAtRestore(ids []TransportEndpointID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closedAtRestore = make(map[TransportEndpointID]struct{}, len(ids))
+	for _, id := range ids {
+		s.closedAtRestore[id] = struct{}{}
+	}
 }
 
 // DisableAllNonLoopbackNICs disables all non-loopback NICs in the stack.
