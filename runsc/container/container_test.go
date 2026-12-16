@@ -5924,6 +5924,14 @@ func TestSpecValidation(t *testing.T) {
 			wantErr: "",
 		},
 		{
+			name: "LiveTCPMigrationAnnotationSuccess",
+			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
+				restoreSpec.Annotations = make(map[string]string)
+				restoreSpec.Annotations["dev.gvisor.flag.allow-live-tcp-migration"] = "false"
+			},
+			wantErr: "",
+		},
+		{
 			name: "DebugLogAnnotationsSuccess",
 			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
 				restoreSpec.Annotations = make(map[string]string)

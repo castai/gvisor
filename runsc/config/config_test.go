@@ -742,6 +742,20 @@ func TestOverrideAllowlist(t *testing.T) {
 			error: "invalid syntax",
 		},
 		{
+			flag:  "allow-live-tcp-migration",
+			value: "false",
+		},
+		{
+			flag:  "allow-live-tcp-migration",
+			value: "true",
+			error: `enabling "allow-live-tcp-migration" requires flag`,
+		},
+		{
+			flag:  "allow-live-tcp-migration",
+			value: "123",
+			error: "invalid syntax",
+		},
+		{
 			flag:  "profile",
 			value: "true",
 			error: "flag override disabled",

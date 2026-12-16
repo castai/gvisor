@@ -158,6 +158,7 @@ var allowedRestoreFlagAnnotations = []string{
 	annotationFlagPrefix + "strace-syscalls",
 	annotationFlagPrefix + "strace-log-size",
 	annotationFlagPrefix + "log-packets",
+	annotationFlagPrefix + "allow-live-tcp-migration",
 }
 
 const annotationMountPrefix = "dev.gvisor.spec.mount."
@@ -186,7 +187,8 @@ func shouldValidateAnnotation(key string) bool {
 		return false
 	}
 	// Flag annotations controlling debug logging can change. They don't impact
-	// the restorability of the snapshot.
+	// the restorability of the snapshot. Whether TCP connections survive is
+	// decided anew at each restore.
 	if strings.HasPrefix(key, annotationFlagPrefix) {
 		for _, allowed := range allowedRestoreFlagAnnotations {
 			if key == allowed {

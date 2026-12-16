@@ -48,6 +48,7 @@ const (
 	flagAllowFlagOverride       = "allow-flag-override"
 	flagPauseExternalNetworking = "pause-external-networking"
 	flagAllowConnectedOnSave    = "allow-connected-on-save"
+	flagAllowLiveTCPMigration   = "allow-live-tcp-migration"
 	flagQDisc                   = "qdisc"
 	flagQDiscTBFRate            = "qdisc-tbf-rate"
 	flagQDiscTBFBurst           = "qdisc-tbf-burst"
@@ -177,7 +178,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Var(goferNetworkNamespacePtr(GoferNetworkNamespaceNull), "gofer-network-namespace", "network namespace for gofers: null (default; an empty namespace shared by all gofers using the same --shared-root, which defaults to --root), new (a new empty namespace per gofer), host (the current namespace), or an absolute path to an existing namespace.")
 	flagSet.Bool("net-raw", false, "enable raw sockets. When false, raw sockets are disabled by removing CAP_NET_RAW from containers (`runsc exec` will still be able to utilize raw sockets). Raw sockets allow malicious containers to craft packets and potentially attack the network.")
 	flagSet.Bool("allow-packet-socket-write", false, "allow writes on AF_PACKET sockets. When false, writes on AF_PACKET sockets will fail. When turned on, untrusted workloads may potentially attack the network because of the ability to craft arbitrary packets.")
-	flagSet.Bool("allow-live-tcp-migration", true, "allow TCP connection state to be migrated. If false, connected TCP endpoints will be terminated during save/restore.")
+	flagSet.Bool(flagAllowLiveTCPMigration, true, "allow TCP connection state to be migrated. If false, connected TCP endpoints will be terminated during save/restore.")
 	flagSet.Bool("gso", true, "enable host segmentation offload if it is supported by a network device.")
 	flagSet.Bool("software-gso", true, "enable gVisor segmentation offload when host offload can't be enabled.")
 	flagSet.Bool("gvisor-gro", false, "enable gVisor generic receive offload")
@@ -236,6 +237,7 @@ var overrideAllowlist = map[string]struct {
 	flagOCISeccomp:              {check: checkOciSeccomp},
 	flagPauseExternalNetworking: {},
 	flagAllowConnectedOnSave:    {},
+	flagAllowLiveTCPMigration:   {check: checkAllowLiveTCPMigration},
 	flagQDisc:                   {check: checkQDisc},
 	flagQDiscTBFRate:            {check: checkQDiscTBFRate},
 	flagQDiscTBFBurst:           {check: checkQDiscTBFBurst},
@@ -265,6 +267,19 @@ func checkOciSeccomp(_ *Config, name string, value string) error {
 	}
 	if !enable {
 		return fmt.Errorf("disabling %q requires flag %q to be enabled", name, flagAllowFlagOverride)
+	}
+	return nil
+}
+
+// checkAllowLiveTCPMigration ensures that live TCP migration can be disabled
+// for a sandbox but not enabled.
+func checkAllowLiveTCPMigration(_ *Config, name string, value string) error {
+	enable, err := strconv.ParseBool(value)
+	if err != nil {
+		return err
+	}
+	if enable {
+		return fmt.Errorf("enabling %q requires flag %q to be enabled", name, flagAllowFlagOverride)
 	}
 	return nil
 }
