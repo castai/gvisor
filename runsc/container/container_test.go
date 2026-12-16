@@ -6054,6 +6054,9 @@ func TestSpecValidation(t *testing.T) {
 				t.Fatalf("spec validation failed for test %v, got: nil, want: %v", test, test.wantErr)
 			}
 
+			if test.wantErr == "" {
+				t.Fatalf("restore failed: %v", err)
+			}
 			got := err.Error()
 			if !strings.Contains(got, test.wantErr) {
 				t.Fatalf("wrong error message, got: %v, want: %v", got, test.wantErr)
