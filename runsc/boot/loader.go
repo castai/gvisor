@@ -1088,6 +1088,13 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 		return nil
 	}
 
+	// A loaded stack does not have this setting, because it is not saved. Set it
+	// here, before LoadFrom restores the TCP endpoints: an endpoint saved by a
+	// checkpoint that keeps the sandbox alive is closed without it.
+	if ns, ok := s.(*netstack.Stack); ok {
+		ns.Stack.SetAllowLiveTCPMigration(l.root.conf.AllowLiveTCPMigration)
+	}
+
 	if l.networkArgs == nil {
 		return nil
 	}

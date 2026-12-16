@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -771,6 +772,44 @@ func TestNetworkConfig(t *testing.T) {
 	}
 	if diff := cmp.Diff(networkArgs.LoopbackLinks, args.LoopbackLinks); diff != "" {
 		t.Errorf("Network config content mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestConfigureNetworkAllowLiveTCPMigration checks that ConfigureNetwork applies
+// the sandbox's TCP migration setting to the stack. The setting is not saved,
+// so a stack loaded from a checkpoint does not have it, and the stack restores
+// its TCP endpoints right after ConfigureNetwork returns.
+func TestConfigureNetworkAllowLiveTCPMigration(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		t.Run(fmt.Sprintf("allow=%t", allow), func(t *testing.T) {
+			conf := testConfig()
+			conf.Network = config.NetworkSandbox
+			conf.AllowLiveTCPMigration = allow
+			l, cleanup, err := createLoader(conf, testSpec())
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			s, ok := l.k.RootNetworkNamespace().Stack().(*netstack.Stack)
+			if !ok {
+				t.Fatalf("root network stack is not netstack")
+			}
+			// A loaded stack may hold any value here.
+			s.Stack.SetAllowLiveTCPMigration(!allow)
+
+			l.mu.Lock()
+			l.networkArgs = &sentryapi.CreateLinksAndRoutesArgs{}
+			err = l.ConfigureNetwork(s)
+			l.mu.Unlock()
+			if err != nil {
+				t.Fatalf("ConfigureNetwork(): %v", err)
+			}
+			if got := s.Stack.AllowLiveTCPMigration(); got != allow {
+				t.Errorf("AllowLiveTCPMigration() = %t, want %t", got, allow)
+			}
+		})
 	}
 }
 
