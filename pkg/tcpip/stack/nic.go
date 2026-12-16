@@ -528,6 +528,10 @@ func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Err
 }
 
 func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
+	if n.stack.paused.Load() && !n.IsLoopback() {
+		return nil
+	}
+
 	// Always an outgoing packet.
 	pkt.PktType = tcpip.PacketOutgoing
 

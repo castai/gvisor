@@ -814,6 +814,57 @@ func TestNetworkSend(t *testing.T) {
 	testSendTo(t, s, "\x03\x00\x00\x00", ep, nil)
 }
 
+// A paused stack must stay silent: after a checkpoint, the packets of its
+// connections belong to the sandbox that restores the checkpoint.
+func TestPausedStackSendsOnlyOnLoopback(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		caps            stack.LinkEndpointCapabilities
+		wantWhilePaused int
+	}{
+		{name: "external", wantWhilePaused: 0},
+		{name: "loopback", caps: stack.CapabilityLoopback, wantWhilePaused: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ep := channel.New(10, defaultMTU, "")
+			ep.LinkEPCapabilities = test.caps
+			s := stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{fakeNetFactory},
+			})
+			if err := s.CreateNIC(1, ep); err != nil {
+				t.Fatalf("CreateNIC(1, _): %s", err)
+			}
+			subnet, err := tcpip.NewSubnet(tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: subnet, NIC: 1}})
+			protocolAddr := tcpip.ProtocolAddress{
+				Protocol: fakeNetNumber,
+				AddressWithPrefix: tcpip.AddressWithPrefix{
+					Address:   tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00")),
+					PrefixLen: fakeDefaultPrefixLen,
+				},
+			}
+			if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(1, %+v, {}): %s", protocolAddr, err)
+			}
+			dst := tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00"))
+
+			s.Pause()
+			if err := sendTo(s, dst, nil); err != nil {
+				t.Errorf("sendTo on a paused stack: %s", err)
+			}
+			if got := ep.Drain(); got != test.wantWhilePaused {
+				t.Errorf("packets sent while paused: got = %d, want = %d", got, test.wantWhilePaused)
+			}
+
+			s.Resume()
+			testSendTo(t, s, "\x03\x00\x00\x00", ep, nil)
+		})
+	}
+}
+
 func TestNetworkSendMultiRoute(t *testing.T) {
 	// Create a stack with the fake network protocol and two addresses per NIC.
 	// The first NIC uses the upper half of the IPv4 address space; the second

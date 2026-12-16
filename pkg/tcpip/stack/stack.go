@@ -109,6 +109,10 @@ type Stack struct {
 	// nicIDGen is used to generate NIC IDs.
 	nicIDGen atomicbitops.Int32 `state:"nosave"`
 
+	// paused is true between Pause and Resume. A paused stack sends packets
+	// on loopback NICs only. It isn't saved: a restored stack isn't paused.
+	paused atomicbitops.Bool `state:"nosave"`
+
 	// preservedNICs and preservedRoutes hold virtual NICs (such as tun/tap) and
 	// their routes across save and restore.
 	// +checklocks:mu
@@ -2291,11 +2295,20 @@ func (s *Stack) Destroy() {
 	s.Wait()
 }
 
-// Pause pauses any protocol level background workers.
+// Pause pauses any protocol level background workers and drops outgoing
+// packets of non-loopback NICs until Resume is called.
+//
+// Timers still fire in a paused stack. If the stack was checkpointed, another
+// sandbox may already own its connections, and a retransmitted segment or ACK
+// from here would corrupt them. Dropped segments are sent again after Resume,
+// as if the network had lost them.
 func (s *Stack) Pause() {
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
+	// The protocols have handled their queued segments now. The replies to
+	// them had to go out, so start to drop only here.
+	s.paused.Store(true)
 }
 
 func (s *Stack) getNICs() map[tcpip.NICID]*nic {
@@ -2417,6 +2430,7 @@ func (s *Stack) Restore() {
 
 // Resume resumes the stack after a save.
 func (s *Stack) Resume() {
+	s.paused.Store(false)
 	s.mu.Lock()
 	for _, nic := range s.preservedNICs {
 		for _, resolver := range nic.linkAddrResolvers {
