@@ -26,7 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-var _ stack.QueueingDiscipline = (*discipline)(nil)
+var _ stack.FlushableQueueingDiscipline = (*discipline)(nil)
 
 const (
 	// BatchSize is the number of packets to write in each syscall. It is 47
@@ -58,6 +58,10 @@ type discipline struct {
 // +stateify savable
 type queueDispatcher struct {
 	lower stack.LinkWriter
+
+	// sendMu is held while packets are taken from queue and written to lower,
+	// so that they leave in order. It is acquired before mu.
+	sendMu sync.Mutex `state:"nosave"`
 
 	mu queueDispatcherMutex `state:"nosave"`
 	// +checklocks:mu
@@ -96,7 +100,6 @@ func (qd *queueDispatcher) dispatchLoop() {
 	s.AddWaker(&qd.closeWaker)
 	defer s.Done()
 
-	var batch stack.PacketBufferList
 	for {
 		switch w := s.Fetch(true); w {
 		case &qd.newPacketWaker:
@@ -111,19 +114,30 @@ func (qd *queueDispatcher) dispatchLoop() {
 		default:
 			panic("unknown waker")
 		}
-		qd.mu.Lock()
-		for pkt := qd.queue.RemoveFront(); pkt != nil; pkt = qd.queue.RemoveFront() {
-			batch.PushBack(pkt)
-			if batch.Len() < BatchSize && !qd.queue.IsEmpty() {
-				continue
-			}
-			qd.mu.Unlock()
-			_, _ = qd.lower.WritePackets(batch)
-			batch.Reset()
-			qd.mu.Lock()
+		qd.sendQueued()
+	}
+}
+
+// sendQueued writes the queued packets to the lower LinkWriter. Packets that
+// another goroutine is writing at the time of the call are written as well when
+// it returns.
+func (qd *queueDispatcher) sendQueued() {
+	qd.sendMu.Lock()
+	defer qd.sendMu.Unlock()
+
+	var batch stack.PacketBufferList
+	qd.mu.Lock()
+	for pkt := qd.queue.RemoveFront(); pkt != nil; pkt = qd.queue.RemoveFront() {
+		batch.PushBack(pkt)
+		if batch.Len() < BatchSize && !qd.queue.IsEmpty() {
+			continue
 		}
 		qd.mu.Unlock()
+		_, _ = qd.lower.WritePackets(batch)
+		batch.Reset()
+		qd.mu.Lock()
 	}
+	qd.mu.Unlock()
 }
 
 // WritePacket implements stack.QueueingDiscipline.WritePacket.
@@ -152,6 +166,13 @@ func (d *discipline) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	}
 	qd.newPacketWaker.Assert()
 	return nil
+}
+
+// Flush implements stack.FlushableQueueingDiscipline.Flush.
+func (d *discipline) Flush() {
+	for i := range d.dispatchers {
+		d.dispatchers[i].sendQueued()
+	}
 }
 
 func (d *discipline) Close() {

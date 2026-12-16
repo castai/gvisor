@@ -1296,6 +1296,16 @@ type QueueingDiscipline interface {
 	Close()
 }
 
+// FlushableQueueingDiscipline is a QueueingDiscipline that sends packets
+// asynchronously and can tell when they are sent.
+type FlushableQueueingDiscipline interface {
+	QueueingDiscipline
+
+	// Flush returns once every packet that was accepted by WritePacket before
+	// the call has been passed to the link endpoint.
+	Flush()
+}
+
 // LinkEndpoint is the interface implemented by data link layer protocols (e.g.,
 // ethernet, loopback, raw) and used by network layer protocols to send packets
 // out through the implementer's data link endpoint. When a link header exists,

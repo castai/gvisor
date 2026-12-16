@@ -37,6 +37,7 @@ go_test(
     srcs = ["qdisc_test.go"],
     deps = [
         ":fifo",
+        "//pkg/atomicbitops",
         "//pkg/buffer",
         "//pkg/refs",
         "//pkg/sync",

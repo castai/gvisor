@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -124,6 +125,46 @@ func TestWriteMorePacketsThanBatchSize(t *testing.T) {
 		}
 		linkEp.Close()
 	}
+}
+
+// slowWriter implements LinkWriter. Each write takes a while.
+type slowWriter struct {
+	written atomicbitops.Int32
+}
+
+func (w *slowWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	time.Sleep(50 * time.Millisecond)
+	w.written.Add(int32(pkts.Len()))
+	return pkts.Len(), nil
+}
+
+// A stack that is about to be destroyed has to know that its last packets left.
+func TestFlushWritesQueuedPackets(t *testing.T) {
+	lower := &slowWriter{}
+	linkEP := fifo.New(lower, 2, 1000)
+	defer linkEP.Close()
+
+	const want = fifo.BatchSize + 1
+	for i := 0; i < want; i++ {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(make([]byte, 1)),
+		})
+		pkt.Hash = uint32(i)
+		if err := linkEP.WritePacket(pkt); err != nil {
+			t.Fatalf("WritePacket: %s", err)
+		}
+		pkt.DecRef()
+	}
+	linkEP.(stack.FlushableQueueingDiscipline).Flush()
+	if got := lower.written.Load(); got != want {
+		t.Errorf("got %d packets written after Flush, want %d", got, want)
+	}
+}
+
+func TestFlushAfterClose(t *testing.T) {
+	linkEP := fifo.New(&slowWriter{}, 1, 2)
+	linkEP.Close()
+	linkEP.(stack.FlushableQueueingDiscipline).Flush()
 }
 
 // TestCloseConcurrentWithWritePacket fires many WritePackets concurrently
