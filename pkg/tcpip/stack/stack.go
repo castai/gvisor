@@ -2249,6 +2249,16 @@ func (s *Stack) Close() {
 	}
 }
 
+// AbortEndpoints aborts all registered transport endpoints, so that the peers
+// of TCP connections get a RST. It also works on a paused stack. The stack is
+// of no use afterwards: call it only if the sandbox is about to be destroyed.
+func (s *Stack) AbortEndpoints() {
+	s.paused.Store(false)
+	for _, e := range s.RegisteredEndpoints() {
+		e.Abort()
+	}
+}
+
 // Wait waits for all transport and link endpoints to halt their worker
 // goroutines.
 //

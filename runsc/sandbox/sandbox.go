@@ -2907,6 +2907,16 @@ func (s *Sandbox) Resume(cid string) error {
 	return nil
 }
 
+// AbortConnections resets all TCP connections of the sandbox. The sandbox can
+// only be destroyed afterwards.
+func (s *Sandbox) AbortConnections() error {
+	log.Debugf("Abort connections of sandbox %q", s.ID)
+	if err := s.call(sentryapi.ContMgrAbortConnections, nil, nil); err != nil {
+		return fmt.Errorf("aborting connections of sandbox %q: %w", s.ID, err)
+	}
+	return nil
+}
+
 // Usage sends the collect call for a container in the sandbox.
 func (s *Sandbox) Usage(Full bool) (controlapi.MemoryUsage, error) {
 	log.Debugf("Usage sandbox %q", s.ID)

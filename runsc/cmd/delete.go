@@ -33,6 +33,9 @@ type Delete struct {
 	containerLoader
 	// force indicates that the container should be terminated if running.
 	force bool
+	// abortConnections indicates that the peers of the sandbox's TCP
+	// connections should get a RST before the sandbox is terminated.
+	abortConnections bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -53,6 +56,7 @@ func (*Delete) Usage() string {
 // SetFlags implements subcommands.Command.SetFlags.
 func (d *Delete) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&d.force, "force", false, "terminate container if running")
+	f.BoolVar(&d.abortConnections, "abort-connections", false, "with --force, reset the TCP connections of a running or paused sandbox before it is terminated. Applies to sandbox IDs only.")
 }
 
 // FetchSpec implements util.SubCommand.FetchSpec.
@@ -104,11 +108,28 @@ func (d *Delete) execute(f *flag.FlagSet, conf *config.Config) error {
 				return err
 			}
 		}
+		if d.abortConnections {
+			if err := abortConnections(c); err != nil {
+				// The peers will notice later. Don't keep the sandbox for that.
+				log.Warningf("%v", err)
+			}
+		}
 		if err := c.Destroy(); err != nil {
 			return fmt.Errorf("destroying container: %v", err)
 		}
 	}
 	return nil
+}
+
+// abortConnections resets the TCP connections of c if it is a live sandbox.
+func abortConnections(c *container.Container) error {
+	if c.Sandbox == nil || !c.Sandbox.IsRootContainer(c.ID) {
+		return nil
+	}
+	if c.Status != container.Running && c.Status != container.Paused {
+		return nil
+	}
+	return c.Sandbox.AbortConnections()
 }
 
 // requireForce returns an error unless the target is a sandbox with no root

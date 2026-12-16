@@ -60,6 +60,27 @@ func TestCubicWindowGrowthAfterPacketLoss(t *testing.T) {
 	}
 }
 
+// The peer of a paused stack that goes away for good must learn that the
+// connection is gone. Otherwise it waits until its own timeouts expire.
+func TestAbortEndpointsOfPausedStackResetsPeer(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+
+	c.Stack().Pause()
+	// Cleanup waits for the workers, which a paused stack never ends.
+	defer c.Stack().Resume()
+	c.Stack().AbortEndpoints()
+
+	v := c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v, checker.TCP(
+		checker.DstPort(context.TestPort),
+		checker.TCPSeqNum(uint32(c.IRS)+1),
+		checker.TCPFlags(header.TCPFlagAck|header.TCPFlagRst),
+	))
+}
+
 func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segmentsPerACK int) {
 	t.Helper()
 	const segmentBytes = 32

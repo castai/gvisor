@@ -150,6 +150,10 @@ const ContMgrPause = "containerManager.Pause"
 // ContMgrResume resumes all tasks.
 const ContMgrResume = "containerManager.Resume"
 
+// ContMgrAbortConnections resets all TCP connections of the sandbox. The
+// sandbox can only be destroyed afterwards.
+const ContMgrAbortConnections = "containerManager.AbortConnections"
+
 // ContMgrWait waits on the init process of the container and returns its
 // ExitStatus.
 const ContMgrWait = "containerManager.Wait"

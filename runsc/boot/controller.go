@@ -743,6 +743,18 @@ func (cm *containerManager) Resume(_, _ *struct{}) error {
 	return control.PostResume(cm.l.k, nil)
 }
 
+// AbortConnections resets all TCP connections of the sandbox, which may be
+// paused. The sandbox can only be destroyed afterwards.
+func (cm *containerManager) AbortConnections(_, _ *struct{}) error {
+	log.Debugf("containerManager.AbortConnections")
+	s, ok := cm.l.k.RootNetworkNamespace().Stack().(*netstack.Stack)
+	if !ok {
+		return fmt.Errorf("aborting connections is only supported with netstack")
+	}
+	s.Stack.AbortEndpoints()
+	return nil
+}
+
 // Wait waits for the init process in the given container.
 func (cm *containerManager) Wait(cid *string, waitStatus *uint32) error {
 	log.Debugf("containerManager.Wait, cid: %s", *cid)
