@@ -2238,6 +2238,12 @@ func (k *Kernel) ApplicationCores() uint {
 	return k.applicationCores
 }
 
+// HasClocks returns whether the kernel has its clocks. A kernel that is being
+// restored has none until its state is loaded.
+func (k *Kernel) HasClocks() bool {
+	return k.timekeeper != nil
+}
+
 // RealtimeClock returns the application CLOCK_REALTIME clock.
 func (k *Kernel) RealtimeClock() ktime.SampledClock {
 	return k.timekeeper.realtimeClock

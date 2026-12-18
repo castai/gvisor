@@ -175,7 +175,15 @@ func (cm *containerManager) onStart() error {
 // Processes retrieves information about processes running in the sandbox.
 func (cm *containerManager) Processes(cid *string, out *[]*controlapi.Process) error {
 	log.Debugf("containerManager.Processes, cid: %s", *cid)
-	return control.Processes(cm.l.k, *cid, out)
+	cm.l.mu.Lock()
+	state := cm.l.state
+	k := cm.l.k
+	cm.l.mu.Unlock()
+	// The kernel of a restore has no clocks until its state is loaded.
+	if state == restoringUnstarted || !k.HasClocks() {
+		return fmt.Errorf("the sandbox is restoring")
+	}
+	return control.Processes(k, *cid, out)
 }
 
 // CreateSubcontainer creates a container within a sandbox.
