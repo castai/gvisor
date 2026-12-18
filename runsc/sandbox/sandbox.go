@@ -885,6 +885,16 @@ func (s *Sandbox) Processes(cid string) ([]*controlapi.Process, error) {
 	return pl, nil
 }
 
+// TCPConnections lists the connected TCP endpoints of the sandbox.
+func (s *Sandbox) TCPConnections() ([]sentryapi.TCPConnection, error) {
+	log.Debugf("Getting TCP connections of sandbox %q", s.ID)
+	var conns []sentryapi.TCPConnection
+	if err := s.call(sentryapi.ContMgrTCPConnections, nil, &conns); err != nil {
+		return nil, fmt.Errorf("retrieving TCP connections from sandbox: %v", err)
+	}
+	return conns, nil
+}
+
 // CreateTraceSession creates a new trace session.
 func (s *Sandbox) CreateTraceSession(config *seccheck.SessionConfig, force bool) error {
 	log.Debugf("Creating trace session in sandbox %q", s.ID)

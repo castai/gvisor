@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"path"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/procfs"
@@ -184,6 +186,42 @@ func (cm *containerManager) Processes(cid *string, out *[]*controlapi.Process) e
 		return fmt.Errorf("the sandbox is restoring")
 	}
 	return control.Processes(k, *cid, out)
+}
+
+// TCPConnections lists the connected TCP endpoints of the root network
+// namespace. A live migration reads it before the checkpoint, to prepare the
+// network for the addresses that the restored endpoints will use.
+func (cm *containerManager) TCPConnections(_ *struct{}, out *[]sentryapi.TCPConnection) error {
+	log.Debugf("containerManager.TCPConnections")
+	ns, ok := cm.l.k.RootNetworkNamespace().Stack().(*netstack.Stack)
+	if !ok {
+		return fmt.Errorf("the sandbox does not use netstack")
+	}
+	for _, te := range ns.Stack.RegisteredEndpoints() {
+		ep, ok := te.(*tcp.Endpoint)
+		if !ok {
+			continue
+		}
+		// A half-closed connection still carries data one way.
+		switch ep.EndpointState() {
+		case tcp.StateEstablished, tcp.StateFinWait1, tcp.StateFinWait2, tcp.StateCloseWait:
+		default:
+			continue
+		}
+		local, err := ep.GetLocalAddress()
+		if err != nil {
+			continue
+		}
+		remote, err := ep.GetRemoteAddress()
+		if err != nil {
+			continue
+		}
+		*out = append(*out, sentryapi.TCPConnection{
+			Local:  net.JoinHostPort(local.Addr.String(), strconv.Itoa(int(local.Port))),
+			Remote: net.JoinHostPort(remote.Addr.String(), strconv.Itoa(int(remote.Port))),
+		})
+	}
+	return nil
 }
 
 // CreateSubcontainer creates a container within a sandbox.

@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -29,6 +30,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -38,22 +40,23 @@ import (
 // Debug implements subcommands.Command for the "debug" command.
 type Debug struct {
 	containerLoader
-	pid          int
-	stacks       bool
-	signal       int
-	profileBlock string
-	profileCPU   string
-	profileHeap  string
-	profileMutex string
-	trace        string
-	strace       string
-	logLevel     string
-	logPackets   string
-	delay        time.Duration
-	duration     time.Duration
-	ps           bool
-	mount        string
-	drainDcache  string
+	pid            int
+	stacks         bool
+	signal         int
+	profileBlock   string
+	profileCPU     string
+	profileHeap    string
+	profileMutex   string
+	trace          string
+	strace         string
+	logLevel       string
+	logPackets     string
+	delay          time.Duration
+	duration       time.Duration
+	ps             bool
+	tcpConnections bool
+	mount          string
+	drainDcache    string
 }
 
 // Name implements subcommands.Command.
@@ -87,6 +90,7 @@ func (d *Debug) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&d.logLevel, "log-level", "", "The log level to set: warning (0), info (1), or debug (2).")
 	f.StringVar(&d.logPackets, "log-packets", "", "A boolean value to enable or disable packet logging: true or false.")
 	f.BoolVar(&d.ps, "ps", false, "lists processes")
+	f.BoolVar(&d.tcpConnections, "tcp-connections", false, "writes the connected TCP endpoints of the sandbox to stdout, as JSON")
 	f.StringVar(&d.mount, "mount", "", "Mount a filesystem (-mount fstype:source:destination).")
 	f.StringVar(&d.drainDcache, "drain-dcache", "", "Drain unused dentries for the filesystem containing this absolute container path.")
 }
@@ -163,6 +167,18 @@ func (d *Debug) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		util.Infof("Sending signal %d to process: %d", d.signal, pid)
 		if err := unix.Kill(pid, unix.Signal(d.signal)); err != nil {
 			return util.Errorf("failed to send signal %d to process %d", d.signal, pid)
+		}
+	}
+	if d.tcpConnections {
+		conns, err := c.Sandbox.TCPConnections()
+		if err != nil {
+			return util.Errorf("retrieving TCP connections: %v", err)
+		}
+		if conns == nil {
+			conns = []sentryapi.TCPConnection{}
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(conns); err != nil {
+			return util.Errorf("writing TCP connections: %v", err)
 		}
 	}
 	if d.stacks {

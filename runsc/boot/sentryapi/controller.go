@@ -32,6 +32,15 @@ const ContMgrRootContainerStart = "containerManager.StartRoot"
 // ContMgrProcesses lists processes running in a container.
 const ContMgrProcesses = "containerManager.Processes"
 
+// ContMgrTCPConnections lists the connected TCP endpoints of the sandbox.
+const ContMgrTCPConnections = "containerManager.TCPConnections"
+
+// TCPConnection is a connected TCP endpoint, with its addresses as "ip:port".
+type TCPConnection struct {
+	Local  string `json:"local"`
+	Remote string `json:"remote"`
+}
+
 // ContMgrCreateSubcontainer creates a sub-container.
 const ContMgrCreateSubcontainer = "containerManager.CreateSubcontainer"
 
