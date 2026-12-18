@@ -228,6 +228,29 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			case header.IPv6AddressSizeBits:
 				netProto = header.IPv6ProtocolNumber
 			}
+			// The peer has another address than the saved one. Clear
+			// connectingAddress, so that it is derived from the new one below.
+			if remote, ok := e.stack.RedirectedAtRestore(id); ok {
+				e.TransportEndpointInfo.ID.RemoteAddress = remote.Addr
+				e.TransportEndpointInfo.ID.RemotePort = remote.Port
+				e.connectingAddress = tcpip.Address{}
+				log.Infof("redirected %+v to %s:%d", id, remote.Addr, remote.Port)
+			}
+			// The stack has a new address in place of the saved one: continue
+			// on the address that it now uses to reach the peer. The port
+			// reservation keeps the saved address, as does boundAddr, which
+			// releases it.
+			if e.stack.MovedAtRestore(e.TransportEndpointInfo.ID.LocalAddress) {
+				r, err := e.stack.FindRoute(0, tcpip.Address{}, e.TransportEndpointInfo.ID.RemoteAddress, netProto, false /* multicastLoop */)
+				if err != nil {
+					e.closeEndpointAtRestore()
+					log.Infof("Cannot find the route for the moved address %+v", e.TransportEndpointInfo.ID)
+					return
+				}
+				e.TransportEndpointInfo.ID.LocalAddress = r.LocalAddress()
+				r.Release()
+				log.Infof("moved the local address of %+v to %s", id, e.TransportEndpointInfo.ID.LocalAddress)
+			}
 			// Get the new local NIC for source IP and do a FindRoute here to
 			// identify if the network config is same. Then only attempt restore,
 			// else close the connection on our end.
@@ -258,7 +281,8 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		// we do not restore SACK information.
 		e.scoreboard.Reset()
 		// Unregister the endpoint before registering again during Connect.
-		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, header.TCPProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+		// The saved demuxer holds the endpoint under its saved ID.
+		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, header.TCPProtocolNumber, id, e, e.boundPortFlags, e.boundBindToDevice)
 		e.mu.Lock()
 		err := e.connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.RemotePort}, false /* handshake */)
 		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {

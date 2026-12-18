@@ -223,6 +223,18 @@ type Stack struct {
 	// +checklocks:mu
 	closedAtRestore map[TransportEndpointID]struct{} `state:"nosave"`
 
+	// movedAtRestore holds the local addresses that the stack had where it was
+	// saved and does not have where it is restored. A TCP connection on one of
+	// them continues on the address that the restored stack uses to reach the
+	// peer.
+	// +checklocks:mu
+	movedAtRestore map[tcpip.Address]struct{} `state:"nosave"`
+
+	// redirectedAtRestore holds the TCP connections that continue to another
+	// remote address when they are restored, keyed by their saved ID.
+	// +checklocks:mu
+	redirectedAtRestore map[TransportEndpointID]tcpip.FullAddress `state:"nosave"`
+
 	// externalNetworkingDisabled indicates whether external networking is
 	// disabled. This means all non-loopback NICs are disabled.
 	externalNetworkingDisabled bool
@@ -2984,6 +2996,49 @@ func (s *Stack) SetConnectionsClosedAtRestore(ids []TransportEndpointID) {
 	for _, id := range ids {
 		s.closedAtRestore[id] = struct{}{}
 	}
+}
+
+// MovedAtRestore returns if addr is a local address that the stack had where
+// it was saved and does not have where it is restored.
+func (s *Stack) MovedAtRestore(addr tcpip.Address) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.movedAtRestore[addr]
+	return ok
+}
+
+// SetAddressesMovedAtRestore sets the local addresses that the stack had where
+// it was saved and does not have where it is restored. Use it when the sandbox
+// gets a new address and something outside it translates the packets, so that
+// the peers still see the old address. It must be called before Restore.
+func (s *Stack) SetAddressesMovedAtRestore(addrs []tcpip.Address) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.movedAtRestore = make(map[tcpip.Address]struct{}, len(addrs))
+	for _, addr := range addrs {
+		s.movedAtRestore[addr] = struct{}{}
+	}
+}
+
+// RedirectedAtRestore returns the remote address on which the TCP connection
+// id continues when it is restored, if it is not the saved one.
+func (s *Stack) RedirectedAtRestore(id TransportEndpointID) (tcpip.FullAddress, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	remote, ok := s.redirectedAtRestore[id]
+	return remote, ok
+}
+
+// SetConnectionsRedirectedAtRestore sets the TCP connections that continue to
+// another remote address when they are restored, keyed by their saved ID. Use
+// it when the sandbox reached the peer through an address that something
+// outside it translated, such as a load balancer on the host where it was
+// saved, and the peer's real address is known. It must be called before
+// Restore.
+func (s *Stack) SetConnectionsRedirectedAtRestore(remotes map[TransportEndpointID]tcpip.FullAddress) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.redirectedAtRestore = remotes
 }
 
 // DisableAllNonLoopbackNICs disables all non-loopback NICs in the stack.

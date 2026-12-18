@@ -42,6 +42,12 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+// newTestAddr is an address in the subnet of testcontext.TestAddr.
+var newTestAddr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x09"))
+
+// newStackAddr is an address in the subnet of testcontext.StackAddr.
+var newStackAddr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x03"))
+
 func TestTCPMigration(t *testing.T) {
 	testCases := []struct {
 		name                 string
@@ -49,7 +55,14 @@ func TestTCPMigration(t *testing.T) {
 		removeConf           bool
 		hasRouteAfterRestore bool
 		// closeAtRestore returns the connection to close, given the test's own.
-		closeAtRestore    func(stack.TransportEndpointID) stack.TransportEndpointID
+		closeAtRestore func(stack.TransportEndpointID) stack.TransportEndpointID
+		// restoredAddr is the address of the restored stack, if not the saved one.
+		restoredAddr tcpip.Address
+		// movedAtRestore tells the restored stack that the saved address moved.
+		movedAtRestore bool
+		// redirectedTo is the remote address to which the restored stack
+		// redirects the connection, if any.
+		redirectedTo      tcpip.FullAddress
 		wantOriginalState tcp.EndpointState
 		wantRestoredState tcp.EndpointState
 		expectRestored    bool
@@ -101,6 +114,37 @@ func TestTCPMigration(t *testing.T) {
 			wantOriginalState: tcp.StateEstablished,
 			wantRestoredState: tcp.StateEstablished,
 			expectRestored:    true,
+		},
+		{
+			name:                 "MigrationAllowed_NewAddress",
+			allowMigration:       true,
+			removeConf:           true,
+			hasRouteAfterRestore: true,
+			restoredAddr:         newStackAddr,
+			wantOriginalState:    tcp.StateEstablished,
+			wantRestoredState:    tcp.StateError,
+			expectRestored:       true,
+		},
+		{
+			name:                 "MigrationAllowed_RedirectedAtRestore",
+			allowMigration:       true,
+			removeConf:           true,
+			hasRouteAfterRestore: true,
+			redirectedTo:         tcpip.FullAddress{Addr: newTestAddr, Port: 8443},
+			wantOriginalState:    tcp.StateEstablished,
+			wantRestoredState:    tcp.StateEstablished,
+			expectRestored:       true,
+		},
+		{
+			name:                 "MigrationAllowed_NewAddress_MovedAtRestore",
+			allowMigration:       true,
+			removeConf:           true,
+			hasRouteAfterRestore: true,
+			restoredAddr:         newStackAddr,
+			movedAtRestore:       true,
+			wantOriginalState:    tcp.StateEstablished,
+			wantRestoredState:    tcp.StateEstablished,
+			expectRestored:       true,
 		},
 	}
 
@@ -157,6 +201,28 @@ func TestTCPMigration(t *testing.T) {
 				restoredStack.SetConnectionsClosedAtRestore([]stack.TransportEndpointID{tc.closeAtRestore(id)})
 			}
 
+			if tc.redirectedTo.Port != 0 {
+				local, err := c.EP.GetLocalAddress()
+				if err != nil {
+					t.Fatalf("GetLocalAddress failed: %v", err)
+				}
+				remote, err := c.EP.GetRemoteAddress()
+				if err != nil {
+					t.Fatalf("GetRemoteAddress failed: %v", err)
+				}
+				restoredStack.SetConnectionsRedirectedAtRestore(map[stack.TransportEndpointID]tcpip.FullAddress{
+					{
+						LocalPort:     local.Port,
+						LocalAddress:  local.Addr,
+						RemotePort:    remote.Port,
+						RemoteAddress: remote.Addr,
+					}: tc.redirectedTo,
+				})
+			}
+			if tc.movedAtRestore {
+				restoredStack.SetAddressesMovedAtRestore([]tcpip.Address{testcontext.StackAddr})
+			}
+
 			loadStats, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), restoredStack)
 			if err != nil {
 				t.Fatalf("Load failed: %v", err)
@@ -169,9 +235,13 @@ func TestTCPMigration(t *testing.T) {
 				if err := restoredStack.CreateNIC(1, ep); err != nil {
 					t.Fatalf("CreateNIC failed: %v", err)
 				}
+				addr := testcontext.StackAddrWithPrefix
+				if tc.restoredAddr.BitLen() != 0 {
+					addr.Address = tc.restoredAddr
+				}
 				if err := restoredStack.AddProtocolAddress(1, tcpip.ProtocolAddress{
 					Protocol:          header.IPv4ProtocolNumber,
-					AddressWithPrefix: testcontext.StackAddrWithPrefix,
+					AddressWithPrefix: addr,
 				}, stack.AddressProperties{}); err != nil {
 					t.Fatalf("AddProtocolAddress failed: %v", err)
 				}
@@ -217,6 +287,24 @@ func TestTCPMigration(t *testing.T) {
 				t.Logf("Subtest %s: got state: %v, want state: %v", tc.name, got, want)
 				if got != want {
 					t.Fatalf("Unexpected restored endpoint state: want %v, got %v", want, got)
+				}
+				if tc.redirectedTo.Port != 0 {
+					remote, err := restoredEP.GetRemoteAddress()
+					if err != nil {
+						t.Fatalf("GetRemoteAddress failed: %v", err)
+					}
+					if remote.Addr != tc.redirectedTo.Addr || remote.Port != tc.redirectedTo.Port {
+						t.Fatalf("Unexpected remote address of the restored endpoint: want %s:%d, got %s:%d", tc.redirectedTo.Addr, tc.redirectedTo.Port, remote.Addr, remote.Port)
+					}
+				}
+				if tc.movedAtRestore {
+					local, err := restoredEP.GetLocalAddress()
+					if err != nil {
+						t.Fatalf("GetLocalAddress failed: %v", err)
+					}
+					if local.Addr != tc.restoredAddr {
+						t.Fatalf("Unexpected local address of the restored endpoint: want %s, got %s", tc.restoredAddr, local.Addr)
+					}
 				}
 			}
 		})

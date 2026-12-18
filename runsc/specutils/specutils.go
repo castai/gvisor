@@ -94,6 +94,23 @@ const (
 	// <local address>-<remote address>, e.g.
 	// "10.0.0.2:41000-192.0.2.1:443,[fd00::2]:41000-[2001:db8::1]:443".
 	AnnotationCloseTCPConnections = "dev.gvisor.internal.close-tcp-connections"
+
+	// AnnotationMovedAddresses lists the addresses that the sandbox had where it
+	// was checkpointed and does not have where it is restored. A TCP connection
+	// on one of them continues on the sandbox's new address. Something outside
+	// the sandbox must translate the packets, so that the peers still see the
+	// old address. Set it on the sandbox's root container. The value is a
+	// comma-separated list of addresses, e.g. "10.0.0.2,fd00::2".
+	AnnotationMovedAddresses = "dev.gvisor.internal.moved-addresses"
+
+	// AnnotationRedirectTCPConnections lists TCP connections that continue to
+	// another remote address when the sandbox is restored. Use it for a
+	// connection that reached its peer through an address that the source host
+	// translated. Set it on the sandbox's root container. The value is a
+	// comma-separated list of <local address>-<remote address>=<new remote
+	// address>, with the addresses as checkpointed, e.g.
+	// "10.0.0.2:41000-10.96.0.10:443=10.0.1.7:8443".
+	AnnotationRedirectTCPConnections = "dev.gvisor.internal.redirect-tcp-connections"
 )
 
 // LINT.ThenChange(:Features)

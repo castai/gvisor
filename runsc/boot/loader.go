@@ -1099,6 +1099,16 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 			return fmt.Errorf("parsing %s annotation: %w", specutils.AnnotationCloseTCPConnections, err)
 		}
 		ns.Stack.SetConnectionsClosedAtRestore(ids)
+		moved, err := parseAddresses(l.root.spec.Annotations[specutils.AnnotationMovedAddresses])
+		if err != nil {
+			return fmt.Errorf("parsing %s annotation: %w", specutils.AnnotationMovedAddresses, err)
+		}
+		ns.Stack.SetAddressesMovedAtRestore(moved)
+		redirected, err := parseTCPRedirections(l.root.spec.Annotations[specutils.AnnotationRedirectTCPConnections])
+		if err != nil {
+			return fmt.Errorf("parsing %s annotation: %w", specutils.AnnotationRedirectTCPConnections, err)
+		}
+		ns.Stack.SetConnectionsRedirectedAtRestore(redirected)
 	}
 
 	if l.networkArgs == nil {
@@ -1163,6 +1173,51 @@ func parseTCPConnections(value string) ([]stack.TransportEndpointID, error) {
 		})
 	}
 	return ids, nil
+}
+
+// parseTCPRedirections parses the value of
+// specutils.AnnotationRedirectTCPConnections.
+func parseTCPRedirections(value string) (map[stack.TransportEndpointID]tcpip.FullAddress, error) {
+	if value == "" {
+		return nil, nil
+	}
+	redirected := make(map[stack.TransportEndpointID]tcpip.FullAddress)
+	for _, redirection := range strings.Split(value, ",") {
+		conn, remoteStr, ok := strings.Cut(redirection, "=")
+		if !ok {
+			return nil, fmt.Errorf("redirection %q is not <connection>=<new remote address>", redirection)
+		}
+		ids, err := parseTCPConnections(conn)
+		if err != nil {
+			return nil, err
+		}
+		remote, err := netip.ParseAddrPort(remoteStr)
+		if err != nil {
+			return nil, fmt.Errorf("new remote address of redirection %q: %w", redirection, err)
+		}
+		redirected[ids[0]] = tcpip.FullAddress{
+			Addr: tcpip.AddrFromSlice(remote.Addr().Unmap().AsSlice()),
+			Port: remote.Port(),
+		}
+	}
+	return redirected, nil
+}
+
+// parseAddresses parses the value of specutils.AnnotationMovedAddresses.
+func parseAddresses(value string) ([]tcpip.Address, error) {
+	if value == "" {
+		return nil, nil
+	}
+	var addrs []tcpip.Address
+	for _, addrStr := range strings.Split(value, ",") {
+		addr, err := netip.ParseAddr(addrStr)
+		if err != nil {
+			return nil, fmt.Errorf("address %q: %w", addrStr, err)
+		}
+		// Endpoints of dual-stack sockets hold IPv4 addresses in 4 bytes.
+		addrs = append(addrs, tcpip.AddrFromSlice(addr.Unmap().AsSlice()))
+	}
+	return addrs, nil
 }
 
 // createProcessArgs creates args that can be used with kernel.CreateProcess.
