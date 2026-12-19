@@ -54,6 +54,7 @@ go_test(
         ":udp",
         "//pkg/buffer",
         "//pkg/refs",
+        "//pkg/state",
         "//pkg/tcpip",
         "//pkg/tcpip/checker",
         "//pkg/tcpip/checksum",

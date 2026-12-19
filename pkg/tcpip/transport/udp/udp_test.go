@@ -16,17 +16,21 @@ package udp_test
 
 import (
 	"bytes"
+	gocontext "context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"math/rand"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -2454,6 +2458,143 @@ func TestForwarder(t *testing.T) {
 	// Also test unhandled forwarder request (returning false) to ensure no PacketBuffer leak.
 	shouldHandle = false
 	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
+}
+
+// TestRestoreMovedAddress restores a connected endpoint on a stack that has
+// another address than the one where it was saved.
+func TestRestoreMovedAddress(t *testing.T) {
+	savedAddr := testutil.MustParse4("10.0.0.1")
+	restoredAddr := testutil.MustParse4("10.0.0.3")
+	peer := tcpip.FullAddress{Addr: testutil.MustParse4("10.0.0.2"), Port: 53}
+
+	newStack := func() *stack.Stack {
+		return stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		})
+	}
+	addNIC := func(t *testing.T, s *stack.Stack, addr tcpip.Address) *channel.Endpoint {
+		t.Helper()
+		link := channel.New(10, context.DefaultMTU, "")
+		if err := s.CreateNIC(1, link); err != nil {
+			t.Fatalf("CreateNIC: %s", err)
+		}
+		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: 24},
+		}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress: %s", err)
+		}
+		s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+		return link
+	}
+
+	for _, tc := range []struct {
+		name string
+		// moved tells the restored stack that the saved address moved.
+		moved bool
+	}{
+		{name: "AddressMoved", moved: true},
+		{name: "AddressGone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStack()
+			defer s.Destroy()
+			defer addNIC(t, s, savedAddr).Close()
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint: %s", err)
+			}
+			defer ep.Close()
+			if err := ep.Connect(peer); err != nil {
+				t.Fatalf("Connect: %s", err)
+			}
+			local, err := ep.GetLocalAddress()
+			if err != nil {
+				t.Fatalf("GetLocalAddress: %s", err)
+			}
+
+			var saved bytes.Buffer
+			if _, err := state.Save(gocontext.Background(), &saved, s); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			restored := newStack()
+			defer restored.Destroy()
+			if tc.moved {
+				restored.SetAddressesMovedAtRestore([]tcpip.Address{savedAddr})
+			}
+			if _, err := state.Load(gocontext.Background(), bytes.NewReader(saved.Bytes()), restored); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			link := addNIC(t, restored, restoredAddr)
+			defer link.Close()
+			// The stack keeps the endpoints to restore in an unexported field.
+			sf, ok := reflect.TypeOf(restored).Elem().FieldByName("restoredEndpoints")
+			if !ok {
+				t.Fatal("stack.Stack has no field restoredEndpoints")
+			}
+			eps := *(*[]stack.RestoredEndpoint)(unsafe.Pointer(uintptr(unsafe.Pointer(restored)) + sf.Offset))
+			if len(eps) != 1 {
+				t.Fatalf("got %d restored endpoints, want 1", len(eps))
+			}
+			restoredEP := eps[0].(tcpip.Endpoint)
+			defer restoredEP.Close()
+			restored.Restore()
+
+			payload := newRandomPayload(arbitraryPayloadSize)
+			var r bytes.Reader
+			r.Reset(payload)
+			_, writeErr := restoredEP.Write(&r, tcpip.WriteOptions{})
+			if !tc.moved {
+				if _, ok := writeErr.(*tcpip.ErrInvalidEndpointState); !ok {
+					t.Fatalf("got Write error %v, want %s", writeErr, &tcpip.ErrInvalidEndpointState{})
+				}
+				return
+			}
+			if writeErr != nil {
+				t.Fatalf("Write: %s", writeErr)
+			}
+			if got, want := mustGetLocalAddress(t, restoredEP), (tcpip.FullAddress{Addr: restoredAddr, Port: local.Port}); got != want {
+				t.Fatalf("got local address %+v, want %+v", got, want)
+			}
+			sent := link.Read()
+			if sent == nil {
+				t.Fatal("the restored endpoint sent nothing")
+			}
+			defer sent.DecRef()
+			sentView := stack.PayloadSince(sent.NetworkHeader())
+			defer sentView.Release()
+			checker.IPv4(t, sentView,
+				checker.SrcAddr(restoredAddr),
+				checker.DstAddr(peer.Addr),
+				checker.UDP(checker.SrcPort(local.Port), checker.DstPort(peer.Port)))
+
+			reply := context.BuildV4UDPPacket(payload, context.Header4Tuple{
+				Src: peer,
+				Dst: tcpip.FullAddress{Addr: restoredAddr, Port: local.Port},
+			}, testTOS, testTTL, false /* badChecksum */)
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+			link.InjectInbound(ipv4.ProtocolNumber, pkt)
+			pkt.DecRef()
+			var got bytes.Buffer
+			if _, err := restoredEP.Read(&got, tcpip.ReadOptions{}); err != nil {
+				t.Fatalf("Read: %s", err)
+			}
+			if !bytes.Equal(got.Bytes(), payload) {
+				t.Fatalf("got %x, want %x", got.Bytes(), payload)
+			}
+		})
+	}
+}
+
+func mustGetLocalAddress(t *testing.T, ep tcpip.Endpoint) tcpip.FullAddress {
+	t.Helper()
+	addr, err := ep.GetLocalAddress()
+	if err != nil {
+		t.Fatalf("GetLocalAddress: %s", err)
+	}
+	return addr
 }
 
 func TestMain(m *testing.M) {
