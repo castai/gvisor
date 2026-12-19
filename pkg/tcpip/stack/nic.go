@@ -889,8 +889,9 @@ func (n *nic) isInGroup(addr tcpip.Address) bool {
 // the NIC receives a packet from the link endpoint.
 func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
 	enabled := n.Enabled()
-	// If the NIC is not yet enabled, don't receive any packets.
-	if !enabled {
+	// If the NIC is not yet enabled, don't receive any packets. Neither does a
+	// non-loopback NIC of a stack that restores its endpoints.
+	if !enabled || (n.stack.restoring.Load() && !n.IsLoopback()) {
 		n.stats.disabledRx.packets.Increment()
 		n.stats.disabledRx.bytes.IncrementBy(uint64(pkt.Data().Size()))
 		return

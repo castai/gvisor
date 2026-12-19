@@ -208,6 +208,7 @@ func TestDisabledRxStatsWhenNICDisabled(t *testing.T) {
 
 func TestPacketWithUnknownNetworkProtocolNumber(t *testing.T) {
 	nic := nic{
+		stack:   &Stack{},
 		stats:   makeNICStats(tcpip.NICStats{}.FillIn()),
 		enabled: atomicbitops.FromBool(true),
 	}

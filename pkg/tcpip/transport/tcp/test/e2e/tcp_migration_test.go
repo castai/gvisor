@@ -62,8 +62,11 @@ func TestTCPMigration(t *testing.T) {
 		movedAtRestore bool
 		// redirectedTo is the remote address to which the restored stack
 		// redirects the connection, if any.
-		redirectedTo      tcpip.FullAddress
-		wantOriginalState tcp.EndpointState
+		redirectedTo tcpip.FullAddress
+		// segmentBeforeRestore makes the peer send a segment to the restored
+		// address before Restore.
+		segmentBeforeRestore bool
+		wantOriginalState    tcp.EndpointState
 		wantRestoredState tcp.EndpointState
 		expectRestored    bool
 	}{
@@ -142,6 +145,18 @@ func TestTCPMigration(t *testing.T) {
 			hasRouteAfterRestore: true,
 			restoredAddr:         newStackAddr,
 			movedAtRestore:       true,
+			wantOriginalState:    tcp.StateEstablished,
+			wantRestoredState:    tcp.StateEstablished,
+			expectRestored:       true,
+		},
+		{
+			name:                 "MigrationAllowed_NewAddress_MovedAtRestore_SegmentBeforeRestore",
+			allowMigration:       true,
+			removeConf:           true,
+			hasRouteAfterRestore: true,
+			restoredAddr:         newStackAddr,
+			movedAtRestore:       true,
+			segmentBeforeRestore: true,
 			wantOriginalState:    tcp.StateEstablished,
 			wantRestoredState:    tcp.StateEstablished,
 			expectRestored:       true,
@@ -251,6 +266,35 @@ func TestTCPMigration(t *testing.T) {
 						NIC:         1,
 					},
 				})
+				if tc.segmentBeforeRestore {
+					// Until Restore, the endpoint is registered under its
+					// saved ID only: the stack must not reset the connection
+					// for a segment that arrives under its new ID.
+					local, err := c.EP.GetLocalAddress()
+					if err != nil {
+						t.Fatalf("GetLocalAddress failed: %v", err)
+					}
+					remote, err := c.EP.GetRemoteAddress()
+					if err != nil {
+						t.Fatalf("GetRemoteAddress failed: %v", err)
+					}
+					pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+						Payload: c.BuildSegmentWithAddrs([]byte{1}, &testcontext.Headers{
+							SrcPort: remote.Port,
+							DstPort: local.Port,
+							Flags:   header.TCPFlagAck | header.TCPFlagPsh,
+							SeqNum:  testcontext.TestInitialSequenceNumber + 1,
+							AckNum:  c.IRS.Add(1),
+							RcvWnd:  30000,
+						}, remote.Addr, addr.Address),
+					})
+					ep.InjectInbound(ipv4.ProtocolNumber, pkt)
+					pkt.DecRef()
+					if reply := ep.Read(); reply != nil {
+						reply.DecRef()
+						t.Fatalf("The restored stack replied to a segment that arrived before Restore")
+					}
+				}
 			}
 
 			stackType := reflect.TypeOf(restoredStack).Elem()
@@ -366,7 +410,7 @@ func TestRestoreListenWithPreexistingConnection(t *testing.T) {
 					DstPort: testcontext.StackPort,
 					Flags:   header.TCPFlagFin | header.TCPFlagAck,
 					SeqNum:  seqnum.Value(testcontext.TestInitialSequenceNumber + 1),
-					AckNum:  c.IRS + 1,
+					AckNum:  c.IRS.Add(1),
 					RcvWnd:  30000,
 				})
 

@@ -97,6 +97,7 @@ func (s *Stack) ensureRNG() {
 //
 // +checklocksexclude:s.mu
 func (s *Stack) afterLoad(context.Context) {
+	s.restoring.Store(true)
 	s.ensureRNG()
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -113,6 +113,13 @@ type Stack struct {
 	// on loopback NICs only. It isn't saved: a restored stack isn't paused.
 	paused atomicbitops.Bool `state:"nosave"`
 
+	// restoring is true from the load of a saved stack until Restore has
+	// restored its endpoints. Until then, an endpoint is registered under its
+	// saved ID only, and a restore can change the ID: the stack would reset a
+	// connection whose segment arrives under the new ID. So non-loopback NICs
+	// drop what they receive in that time, and the peers send it again.
+	restoring atomicbitops.Bool `state:"nosave"`
+
 	// preservedNICs and preservedRoutes hold virtual NICs (such as tun/tap) and
 	// their routes across save and restore.
 	// +checklocks:mu
@@ -2463,6 +2470,10 @@ func (s *Stack) Restore() {
 	// Make sure all the endpoints are loaded correctly before resuming the
 	// protocol level background workers.
 	tcpip.AsyncLoading.Wait()
+
+	// Receive again before the protocols send their restore probes, whose
+	// replies the endpoints wait for.
+	s.restoring.Store(false)
 
 	// Now restore any protocol level background workers.
 	for _, p := range s.transportProtocols {
