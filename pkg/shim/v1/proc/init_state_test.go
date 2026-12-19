@@ -19,10 +19,12 @@ import (
 	"os/exec"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/containerd/console"
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	runc "github.com/containerd/go-runc"
+	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 )
 
@@ -89,17 +91,55 @@ func TestCreatedStateStartFailureClosesIO(t *testing.T) {
 	}
 }
 
-// TestCreatedStateStartFailureSandbox verifies that a sandbox is left in the
-// created state on start failure, so that it can still be deleted.
+// TestCreatedStateStartFailureSandbox verifies that a sandbox that fails to
+// start or restore is stopped and reports its exit. Containerd waits for that
+// exit before it removes the sandbox.
 func TestCreatedStateStartFailureSandbox(t *testing.T) {
-	p := New("id", &runsccmd.Runsc{Command: "/nonexistent-runsc"}, stdio.Stdio{Terminal: true})
-	p.Platform = fakePlatform{}
-	p.Sandbox = true
+	for _, tc := range []struct {
+		name  string
+		start func(context.Context, *Init) error
+	}{
+		{
+			name:  "start",
+			start: func(ctx context.Context, p *Init) error { return p.Start(ctx) },
+		},
+		{
+			name: "restore",
+			start: func(ctx context.Context, p *Init) error {
+				return p.Restore(ctx, &extension.RestoreConfig{ImagePath: "/nonexistent-image"})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "sandbox-" + tc.name
+			p := New(id, &runsccmd.Runsc{Command: "/nonexistent-runsc"}, stdio.Stdio{Terminal: true})
+			p.Platform = fakePlatform{}
+			p.Sandbox = true
 
-	if err := p.Start(t.Context()); err == nil {
-		t.Fatal("Start() succeeded, want error")
-	}
-	if _, ok := p.initState.(*createdState); !ok {
-		t.Errorf("initState = %T, want *createdState", p.initState)
+			if err := tc.start(t.Context(), p); err == nil {
+				t.Fatal("start succeeded, want error")
+			}
+			if _, ok := p.initState.(*stoppedState); !ok {
+				t.Errorf("initState = %T, want *stoppedState", p.initState)
+			}
+			if got := p.ExitStatus(); got != InternalErrorCode {
+				t.Errorf("ExitStatus() = %d, want %d", got, InternalErrorCode)
+			}
+			timeout := time.After(10 * time.Second)
+			for {
+				select {
+				case e := <-ExitCh:
+					if e.ID != id {
+						continue
+					}
+					if e.Status != InternalErrorCode {
+						t.Errorf("exit status = %d, want %d", e.Status, InternalErrorCode)
+					}
+					return
+				case <-timeout:
+					t.Fatal("no exit was reported for the sandbox")
+				}
+			}
+		})
 	}
 }

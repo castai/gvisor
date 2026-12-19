@@ -18,6 +18,7 @@ package proc
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/containerd/errdefs"
 	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
@@ -97,7 +98,25 @@ func (s *createdState) Start(ctx context.Context, restoreConf *extension.Restore
 			}
 			s.p.setExited(InternalErrorCode)
 			s.transition(stopped)
+			return err
 		}
+		// A sandbox that failed to start or restore never gets the goroutine
+		// that waits for its exit. Containerd waits for that exit when it
+		// cleans up the failed start and again on every later stop, so the
+		// sandbox and its pod could never be removed. Kill what is left of
+		// the sandbox, mark it stopped and report its exit, as for a sandbox
+		// that exits. The caller holds the runtime lock, and the exit is sent
+		// from a goroutine because its consumer takes that lock.
+		_ = s.p.killAllLocked(ctx)
+		s.p.setExited(InternalErrorCode)
+		s.transition(stopped)
+		go func() {
+			ExitCh <- Exit{
+				Timestamp: time.Now(),
+				ID:        s.p.id,
+				Status:    InternalErrorCode,
+			}
+		}()
 		return err
 	}
 	s.transition(running)
